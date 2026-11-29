@@ -47,6 +47,8 @@ Billket is a Flutter business application for invoicing, inventory, payments, GS
 
 Availability and completeness vary by workflow. In particular, report screens are not a substitute for accounting review or government filing software.
 
+**GST limitation:** Billket does not currently connect to GSTN or import GSTR-2B statements. The GSTR-2B screen will not fabricate reconciliation rows, and purchase tax is excluded from eligible ITC until verified data is available. Review GST calculations with a qualified accountant before filing.
+
 ## Architecture
 
 ```mermaid
@@ -166,7 +168,7 @@ NODE_ENV=development
 JWT_SECRET=replace-with-a-long-random-secret
 ```
 
-Set a unique, high-entropy `JWT_SECRET` outside local development; never commit real secrets. The Prisma SQLite URL is currently defined in `backend/prisma/schema.prisma`, rather than read from `DATABASE_URL`.
+Set a unique, high-entropy `JWT_SECRET` of at least 32 characters in production; the server refuses to start with a missing, short, or development fallback secret. Never commit real secrets. The Prisma SQLite URL is currently defined in `backend/prisma/schema.prisma`, rather than read from `DATABASE_URL`.
 
 The Flutter API client defaults to `http://10.0.2.2:4000`, the Android emulator address for reaching the host machine. An Android device, desktop app, or browser may need an address reachable from that target (for example, the development machine's LAN address). The client also supports setting a base URL in code through `ApiClient`.
 

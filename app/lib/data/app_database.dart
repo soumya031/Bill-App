@@ -8,6 +8,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart' as ffi;
 class AppDatabase {
   AppDatabase._();
   static final AppDatabase instance = AppDatabase._();
+  static const int _currentVersion = 2;
 
   Database? _db;
   bool get _supportsSqlite =>
@@ -26,7 +27,7 @@ class AppDatabase {
     ffi.sqfliteFfiInit();
     _db = await ffi.databaseFactoryFfi.openDatabase(
       ffi.inMemoryDatabasePath,
-      options: ffi.OpenDatabaseOptions(version: 1, onCreate: createSchema),
+      options: ffi.OpenDatabaseOptions(version: _currentVersion, onCreate: createSchema),
     );
     return _db!;
   }
@@ -34,9 +35,9 @@ class AppDatabase {
   Future<Database> _connect() async {
     return _db ??= await openDatabase(
       '${await getDatabasesPath()}/ledger_pilot.db',
-      version: 1,
+      version: _currentVersion,
       onCreate: createSchema,
-      onOpen: _migrate,
+      onUpgrade: onUpgrade,
     );
   }
 
@@ -46,17 +47,20 @@ class AppDatabase {
     final dir = await getApplicationSupportDirectory();
     _db = await ffi.databaseFactoryFfi.openDatabase(
       '${dir.path}/ledger_pilot.db',
-      options: ffi.OpenDatabaseOptions(version: 1, onCreate: createSchema, onOpen: _migrate),
+      options: ffi.OpenDatabaseOptions(
+        version: _currentVersion,
+        onCreate: createSchema,
+        onUpgrade: onUpgrade,
+      ),
     );
     return _db!;
   }
 
-  static Future<void> _migrate(Database db) async {
-    try {
-      await db.execute('ALTER TABLE businesses ADD COLUMN upi_id TEXT;');
-    } catch (_) {}
-    try {
-      await db.execute('''
+  static Future<void> onUpgrade(Database db, int oldVersion, int newVersion) async {
+    if (oldVersion < 2 && newVersion >= 2) {
+      await db.transaction((txn) async {
+        await _addColumnIfMissing(txn, 'businesses', 'upi_id', 'TEXT');
+        await txn.execute('''
         CREATE TABLE IF NOT EXISTS cheques (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           business_id INTEGER NOT NULL,
@@ -75,13 +79,26 @@ class AppDatabase {
           notes TEXT
         );
       ''');
-    } catch (_) {}
-    try {
-      await db.execute('ALTER TABLE bank_accounts ADD COLUMN ifsc TEXT;');
-    } catch (_) {}
-    try {
-      await db.execute("ALTER TABLE bank_accounts ADD COLUMN account_type TEXT DEFAULT 'Current';");
-    } catch (_) {}
+        await _addColumnIfMissing(txn, 'bank_accounts', 'ifsc', 'TEXT');
+        await _addColumnIfMissing(
+          txn,
+          'bank_accounts',
+          'account_type',
+          "TEXT DEFAULT 'Current'",
+        );
+      });
+    }
+  }
+
+  static Future<void> _addColumnIfMissing(
+    DatabaseExecutor db,
+    String table,
+    String column,
+    String definition,
+  ) async {
+    final columns = await db.rawQuery('PRAGMA table_info($table)');
+    if (columns.any((entry) => entry['name'] == column)) return;
+    await db.execute('ALTER TABLE $table ADD COLUMN $column $definition');
   }
 
   /// Lets tests drive the real repository against an in-memory database.

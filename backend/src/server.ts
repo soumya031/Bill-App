@@ -1,4 +1,4 @@
-import Fastify from 'fastify';
+import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import fastifyCors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
 import fs from 'fs';
@@ -1207,6 +1207,28 @@ app.get('/api/v1/sync/pull', async (request, reply) => {
 // Phase 6: Web Admin Panel REST API Suite
 // ==========================================
 
+async function requirePlatformAdmin(
+  request: FastifyRequest,
+  reply: FastifyReply,
+): Promise<boolean> {
+  const user = (request as FastifyRequest & { user?: { sub?: unknown } }).user;
+  if (typeof user?.sub !== 'string') {
+    reply.code(403).send({ error: 'Requires platform administrator role' });
+    return false;
+  }
+
+  const dbUser = await prisma.user.findUnique({
+    where: { id: user.sub },
+    select: { role: true },
+  });
+  if (dbUser?.role !== 'admin') {
+    reply.code(403).send({ error: 'Requires platform administrator role' });
+    return false;
+  }
+
+  return true;
+}
+
 // Admin Authentication Login
 app.post('/api/v1/admin/login', async (request, reply) => {
   const parsed = authLoginSchema.safeParse(request.body);
@@ -1216,7 +1238,7 @@ app.post('/api/v1/admin/login', async (request, reply) => {
 
   try {
     const result = await loginUser(parsed.data);
-    if (result.user.role !== 'owner' && result.user.role !== 'admin') {
+    if (result.user.role !== 'admin') {
       return reply.code(403).send({ error: 'Access denied: Requires administrator privileges' });
     }
     return reply.send(result);
@@ -1227,10 +1249,8 @@ app.post('/api/v1/admin/login', async (request, reply) => {
 
 // Admin Self Profile
 app.get('/api/v1/admin/me', async (request, reply) => {
+  if (!(await requirePlatformAdmin(request, reply))) return;
   const user = (request as any).user;
-  if (!user || (user.role !== 'owner' && user.role !== 'admin')) {
-    return reply.code(403).send({ error: 'Requires admin or owner role' });
-  }
   const dbUser = await prisma.user.findUnique({
     where: { id: user.sub },
     select: { id: true, name: true, email: true, role: true, createdAt: true },
@@ -1240,30 +1260,24 @@ app.get('/api/v1/admin/me', async (request, reply) => {
 
 // Admin Overview Metrics
 app.get('/api/v1/admin/overview', async (request, reply) => {
+  if (!(await requirePlatformAdmin(request, reply))) return;
   const user = (request as any).user;
-  if (!user || (user.role !== 'owner' && user.role !== 'admin')) {
-    return reply.code(403).send({ error: 'Requires admin or owner role' });
-  }
   const overview = await getAdminOverview();
   return reply.send(overview);
 });
 
 // Businesses Oversight
 app.get('/api/v1/admin/businesses', async (request, reply) => {
+  if (!(await requirePlatformAdmin(request, reply))) return;
   const user = (request as any).user;
-  if (!user || (user.role !== 'owner' && user.role !== 'admin')) {
-    return reply.code(403).send({ error: 'Requires admin or owner role' });
-  }
   const search = (request.query as any)?.search as string | undefined;
   const list = await listAdminBusinesses(search);
   return reply.send(list);
 });
 
 app.get('/api/v1/admin/businesses/:id', async (request, reply) => {
+  if (!(await requirePlatformAdmin(request, reply))) return;
   const user = (request as any).user;
-  if (!user || (user.role !== 'owner' && user.role !== 'admin')) {
-    return reply.code(403).send({ error: 'Requires admin or owner role' });
-  }
   const { id } = request.params as { id: string };
   const detail = await getAdminBusinessDetail(id);
   if (!detail) {
@@ -1274,10 +1288,8 @@ app.get('/api/v1/admin/businesses/:id', async (request, reply) => {
 
 // Subscription & License Gate
 app.patch('/api/v1/admin/businesses/:id/subscription', async (request, reply) => {
+  if (!(await requirePlatformAdmin(request, reply))) return;
   const user = (request as any).user;
-  if (!user || (user.role !== 'owner' && user.role !== 'admin')) {
-    return reply.code(403).send({ error: 'Requires admin or owner role' });
-  }
   const { id } = request.params as { id: string };
   const subSchema = z.object({
     tier: z.enum(['free', 'trial', 'pro', 'enterprise']).optional(),
@@ -1300,19 +1312,15 @@ app.patch('/api/v1/admin/businesses/:id/subscription', async (request, reply) =>
 
 // Users Management
 app.get('/api/v1/admin/users', async (request, reply) => {
+  if (!(await requirePlatformAdmin(request, reply))) return;
   const user = (request as any).user;
-  if (!user || (user.role !== 'owner' && user.role !== 'admin')) {
-    return reply.code(403).send({ error: 'Requires admin or owner role' });
-  }
   const users = await listAdminUsers();
   return reply.send(users);
 });
 
 app.patch('/api/v1/admin/users/:id/role', async (request, reply) => {
+  if (!(await requirePlatformAdmin(request, reply))) return;
   const user = (request as any).user;
-  if (!user || (user.role !== 'owner' && user.role !== 'admin')) {
-    return reply.code(403).send({ error: 'Requires admin or owner role' });
-  }
   const { id } = request.params as { id: string };
   const roleSchema = z.object({
     role: z.enum(['owner', 'admin', 'manager', 'salesman', 'cashier', 'accountant', 'ca']),
@@ -1332,20 +1340,16 @@ app.patch('/api/v1/admin/users/:id/role', async (request, reply) => {
 
 // System Health & Telemetry
 app.get('/api/v1/admin/health', async (request, reply) => {
+  if (!(await requirePlatformAdmin(request, reply))) return;
   const user = (request as any).user;
-  if (!user || (user.role !== 'owner' && user.role !== 'admin')) {
-    return reply.code(403).send({ error: 'Requires admin or owner role' });
-  }
   const health = await getSystemHealthTelemetry();
   return reply.send(health);
 });
 
 // Cloud Backups
 app.post('/api/v1/admin/backups', async (request, reply) => {
+  if (!(await requirePlatformAdmin(request, reply))) return;
   const user = (request as any).user;
-  if (!user || (user.role !== 'owner' && user.role !== 'admin')) {
-    return reply.code(403).send({ error: 'Requires admin or owner role' });
-  }
   try {
     const backup = await createDatabaseBackup(user.sub);
     return reply.code(201).send(backup);
@@ -1355,20 +1359,16 @@ app.post('/api/v1/admin/backups', async (request, reply) => {
 });
 
 app.get('/api/v1/admin/backups', async (request, reply) => {
+  if (!(await requirePlatformAdmin(request, reply))) return;
   const user = (request as any).user;
-  if (!user || (user.role !== 'owner' && user.role !== 'admin')) {
-    return reply.code(403).send({ error: 'Requires admin or owner role' });
-  }
   const backups = await listDatabaseBackups();
   return reply.send(backups);
 });
 
 // Download Backup File
 app.get('/api/v1/admin/backups/:filename', async (request, reply) => {
+  if (!(await requirePlatformAdmin(request, reply))) return;
   const user = (request as any).user;
-  if (!user || (user.role !== 'owner' && user.role !== 'admin')) {
-    return reply.code(403).send({ error: 'Requires admin or owner role' });
-  }
   const { filename } = request.params as { filename: string };
   // Security check: filename must match backup-*.db without directory traversal
   if (!/^backup-[\w.-]+\.db$/.test(filename)) {
@@ -1386,10 +1386,8 @@ app.get('/api/v1/admin/backups/:filename', async (request, reply) => {
 
 // Sync Queue Inspector & Retry
 app.get('/api/v1/admin/sync/queue', async (request, reply) => {
+  if (!(await requirePlatformAdmin(request, reply))) return;
   const user = (request as any).user;
-  if (!user || (user.role !== 'owner' && user.role !== 'admin')) {
-    return reply.code(403).send({ error: 'Requires admin or owner role' });
-  }
   const status = (request.query as any)?.status as string | undefined;
   const limit = Math.min(Number((request.query as any)?.limit ?? 100), 500);
   const items = await getSyncQueueInspector(status, limit);
@@ -1397,10 +1395,8 @@ app.get('/api/v1/admin/sync/queue', async (request, reply) => {
 });
 
 app.post('/api/v1/admin/sync/retry/:id', async (request, reply) => {
+  if (!(await requirePlatformAdmin(request, reply))) return;
   const user = (request as any).user;
-  if (!user || (user.role !== 'owner' && user.role !== 'admin')) {
-    return reply.code(403).send({ error: 'Requires admin or owner role' });
-  }
   const { id } = request.params as { id: string };
   try {
     const item = await retrySyncQueueItem(id);
@@ -1412,10 +1408,8 @@ app.post('/api/v1/admin/sync/retry/:id', async (request, reply) => {
 
 // Audit Logs
 app.get('/api/v1/admin/audit-logs', async (request, reply) => {
+  if (!(await requirePlatformAdmin(request, reply))) return;
   const user = (request as any).user;
-  if (!user || (user.role !== 'owner' && user.role !== 'admin')) {
-    return reply.code(403).send({ error: 'Requires admin or owner role' });
-  }
   const businessId = (request.query as any)?.businessId as string | undefined;
   const limit = Math.min(Number((request.query as any)?.limit ?? 100), 500);
   const logs = await getAuditLogs(limit, businessId);

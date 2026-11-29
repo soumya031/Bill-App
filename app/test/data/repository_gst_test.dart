@@ -45,6 +45,7 @@ void main() {
     required int gstRate,
     required double qty,
     required int price,
+    String? date,
     String? customerState,
     int amountPaid = 0,
   }) async {
@@ -60,7 +61,7 @@ void main() {
       number: await repo.nextInvoiceNumber(businessId, 'INV'),
       customerId: customerId,
       customerName: customerName,
-      date: isoDate(DateTime.now()),
+      date: date ?? isoDate(DateTime.now()),
       gstType: customerState != null && customerState != 'Maharashtra' ? 'inter' : 'intra',
       quote: quote,
       lines: [
@@ -127,9 +128,39 @@ void main() {
     expect(summary.totalOutputTax, 1800000);
     expect(summary.b2bCount, 1);
     expect(summary.totalInvoices, 1);
-    expect(summary.totalPurchasesTaxable, 5900000);
-    expect(summary.totalInputTaxCredit, greaterThan(0));
+    expect(summary.totalPurchasesTaxable, 5000000);
+    expect(summary.totalInputTaxCredit, 0);
     expect(summary.netTaxPayable, greaterThan(0));
+    final pendingTaxRows = await db.rawQuery(
+      "SELECT SUM(debit) AS total FROM ledger WHERE business_id = ? AND account = 'gst:input:pending'",
+      [businessId],
+    );
+    expect((pendingTaxRows.first['total'] as num).toInt(), 900000);
+
+    await db.insert('ledger', {
+      'business_id': businessId,
+      'date': isoDate(DateTime.now()),
+      'account': 'gst:input',
+      'debit': 900000,
+      'credit': 0,
+    });
+    final verifiedSummary = await repo.getGstTaxSummary(businessId);
+    expect(verifiedSummary.totalInputTaxCredit, 900000);
+  });
+
+  test('Gstr2bData does not fabricate portal statements from local purchases', () async {
+    await repo.createPurchase(
+      businessId: businessId,
+      supplierId: null,
+      supplierName: 'Hardware Vendor',
+      date: isoDate(DateTime.now()),
+      items: [(null, 'Parts', 1.0, 5000000, 18)],
+      amountPaid: 5900000,
+    );
+
+    final entries = await repo.getGstr2bData(businessId);
+
+    expect(entries, isEmpty);
   });
 
   test('Gstr1Data separates B2B, B2CL, and B2CS correctly', () async {
@@ -260,5 +291,51 @@ void main() {
     final gstr3b = await repo.getGstr3bData(businessId, period: 'October 2026');
     expect(gstr3b.period, 'October 2026');
     expect(gstr3b.totalTaxPayableCash, greaterThanOrEqualTo(0));
+  });
+
+  test('Gstr3bData limits totals to the selected date range', () async {
+    final customerId = await repo.upsertCustomer(Customer(
+      name: 'Local Consumer',
+      state: 'Maharashtra',
+    ));
+    final productId = await repo.upsertProduct(Product(
+      name: 'Widget',
+      salePrice: 2000000,
+      stock: 10,
+      hsn: '8471',
+      gstRate: 18,
+    ));
+
+    await makeSale(
+      customerId: customerId,
+      customerName: 'Local Consumer',
+      productId: productId,
+      productName: 'Widget',
+      hsn: '8471',
+      gstRate: 18,
+      qty: 1,
+      price: 2000000,
+      date: '2026-10-15',
+    );
+    await makeSale(
+      customerId: customerId,
+      customerName: 'Local Consumer',
+      productId: productId,
+      productName: 'Widget',
+      hsn: '8471',
+      gstRate: 18,
+      qty: 1,
+      price: 2000000,
+      date: '2026-11-15',
+    );
+
+    final october = await repo.getGstr3bData(
+      businessId,
+      period: 'October 2026',
+      from: DateTime(2026, 10, 1),
+      to: DateTime(2026, 10, 31),
+    );
+
+    expect(october.outwardTaxableSupplies, 2000000);
   });
 }

@@ -108,7 +108,6 @@ function updateLatencyIndicator(latencyMs) {
 function initAuth() {
   const overlay = document.getElementById('auth-modal-overlay');
   const form = document.getElementById('form-admin-login');
-  const btnQuick = document.getElementById('btn-fill-dev-creds');
   const errorMsg = document.getElementById('login-error-msg');
   const btnLogout = document.getElementById('btn-logout');
 
@@ -149,29 +148,6 @@ function initAuth() {
       submitBtn.disabled = false;
       submitBtn.innerHTML = '<span>Authenticate to Dashboard</span>';
     }
-  });
-
-  btnQuick?.addEventListener('click', async () => {
-    // Fill credentials or register a local dev superadmin if none exists
-    const emailInput = document.getElementById('login-email');
-    const passInput = document.getElementById('login-password');
-    emailInput.value = 'admin@billket.example';
-    passInput.value = 'admin123';
-
-    // Auto-create local admin if needed
-    try {
-      await fetch('/api/v1/auth/register', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: 'Executive SuperAdmin',
-          email: 'admin@billket.example',
-          password: 'admin123',
-        }),
-      });
-    } catch {}
-
-    form.requestSubmit();
   });
 
   btnLogout?.addEventListener('click', () => {

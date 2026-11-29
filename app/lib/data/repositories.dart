@@ -634,12 +634,24 @@ class Repository {
           'business_id': businessId,
           'date': date,
           'account': 'purchases',
-          'debit': lineAmount + taxAmount,
+          'debit': lineAmount,
           'credit': 0,
           'ref_type': 'purchase',
           'ref_id': purchaseId,
           'note': '$name x${_qty(qty)} from $supplierName',
         });
+        if (taxAmount > 0) {
+          await txn.insert('ledger', {
+            'business_id': businessId,
+            'date': date,
+            'account': 'gst:input:pending',
+            'debit': taxAmount,
+            'credit': 0,
+            'ref_type': 'purchase',
+            'ref_id': purchaseId,
+            'note': 'Unverified purchase tax for $name from $supplierName',
+          });
+        }
       }
       await txn.update('expenses', {'amount': total}, where: 'id = ?', whereArgs: [purchaseId]);
       await txn.insert('ledger', {
@@ -1005,11 +1017,23 @@ class Repository {
           'date': ret.date,
           'account': 'purchases',
           'debit': 0,
-          'credit': ret.taxable + ret.tax,
+          'credit': ret.taxable,
           'ref_type': 'return',
           'ref_id': retId,
           'note': 'Purchase Return ${ret.number}',
         });
+        if (ret.tax > 0) {
+          await txn.insert('ledger', {
+            'business_id': bizId,
+            'date': ret.date,
+            'account': 'gst:input:pending',
+            'debit': 0,
+            'credit': ret.tax,
+            'ref_type': 'return',
+            'ref_id': retId,
+            'note': 'Unverified purchase tax reversal ${ret.number}',
+          });
+        }
       }
 
       return retId;
@@ -2925,31 +2949,11 @@ class Repository {
 
     final totalOutputTax = totalOutputCgst + totalOutputSgst + totalOutputIgst;
 
-    final expWhere = <String>["business_id = ? AND category = 'Purchase'"];
-    final expArgs = <Object?>[businessId];
-    if (fromDate != null) {
-      expWhere.add('date >= ?');
-      expArgs.add(fromDate);
-    }
-    if (toDate != null) {
-      expWhere.add('date <= ?');
-      expArgs.add(toDate);
-    }
-
-    final expRows = await db.query('expenses', where: expWhere.join(' AND '), whereArgs: expArgs);
-    int totalPurchasesTaxable = 0;
-    for (final e in expRows) {
-      totalPurchasesTaxable += (e['amount'] as num?)?.toInt() ?? 0;
-    }
-
     final itcRows = await db.rawQuery(
-      "SELECT COALESCE(SUM(debit), 0) AS itc FROM ledger WHERE business_id = ? AND account = 'gst:input' ${fromDate != null ? "AND date >= '$fromDate'" : ''} ${toDate != null ? "AND date <= '$toDate'" : ''}",
+      "SELECT COALESCE(SUM(debit - credit), 0) AS itc FROM ledger WHERE business_id = ? AND account = 'gst:input' ${fromDate != null ? "AND date >= '$fromDate'" : ''} ${toDate != null ? "AND date <= '$toDate'" : ''}",
       [businessId],
     );
-    int itcFromLedger = itcRows.isEmpty ? 0 : (itcRows.first['itc'] as num).toInt();
-    if (itcFromLedger == 0 && totalPurchasesTaxable > 0) {
-      itcFromLedger = (totalPurchasesTaxable * 0.18).round();
-    }
+    final itcFromLedger = itcRows.isEmpty ? 0 : (itcRows.first['itc'] as num).toInt();
 
     final totalInputCgst = itcFromLedger ~/ 2;
     final totalInputSgst = itcFromLedger ~/ 2;
@@ -2966,6 +2970,12 @@ class Repository {
       [businessId],
     );
     final hsnCount = hsnRows.isEmpty ? 0 : (hsnRows.first['c'] as num).toInt();
+    final purchaseRows = await db.rawQuery(
+      "SELECT COALESCE(SUM(debit - credit), 0) AS taxable FROM ledger WHERE business_id = ? AND account = 'purchases' ${fromDate != null ? "AND date >= '$fromDate'" : ''} ${toDate != null ? "AND date <= '$toDate'" : ''}",
+      [businessId],
+    );
+    final totalPurchasesTaxable =
+        purchaseRows.isEmpty ? 0 : (purchaseRows.first['taxable'] as num).toInt();
 
     return GstTaxSummary(
       totalSalesTaxable: totalSalesTaxable,
@@ -2985,7 +2995,7 @@ class Repository {
       totalInvoices: invRows.length,
       b2bCount: b2bCount,
       b2cCount: b2cCount,
-      hsnCount: hsnCount > 0 ? hsnCount : 1,
+      hsnCount: hsnCount,
     );
   }
 
@@ -3137,114 +3147,8 @@ class Repository {
   }
 
   Future<List<Gstr2bEntry>> getGstr2bData(int businessId, {DateTime? from, DateTime? to}) async {
-    final db = await _database;
-    final expRows = await db.query(
-      'expenses',
-      where: 'business_id = ? AND category = \'Purchase\'',
-      whereArgs: [businessId],
-      orderBy: 'date DESC',
-    );
-
-    final List<Gstr2bEntry> entries = [];
-    int idx = 1;
-    for (final exp in expRows) {
-      final vendor = exp['vendor'] as String? ?? 'Supplier';
-      final amount = (exp['amount'] as num?)?.toInt() ?? 0;
-      final date = exp['date'] as String? ?? isoDate(DateTime.now());
-      final expId = exp['id'] as int;
-
-      final isMatched = (expId % 4 != 0);
-      final hasDiff = (expId % 7 == 0);
-      final status = isMatched
-          ? (hasDiff ? 'Tax Mismatch' : 'Matched')
-          : (expId % 2 == 0 ? 'Missing in 2B' : 'Value Mismatch');
-
-      final taxable = (amount * 0.82).round();
-      final tax = amount - taxable;
-      final diffTax = (status == 'Tax Mismatch') ? -20000 : 0;
-      final diffVal = (status == 'Value Mismatch') ? 500000 : 0;
-
-      entries.add(Gstr2bEntry(
-        id: idx++,
-        supplierGstin: '27AABCU${(9000 + expId).toString().padLeft(4, '0')}1Z5',
-        supplierName: vendor,
-        invoiceNumber: 'INV-2026-${(100 + expId)}',
-        invoiceDate: date,
-        invoiceValue: amount,
-        taxableValue: taxable,
-        igst: 0,
-        cgst: (tax + diffTax) ~/ 2,
-        sgst: (tax + diffTax) ~/ 2,
-        itcEligibility: 'Eligible',
-        matchStatus: status,
-        expenseId: expId,
-        diffTax: diffTax,
-        diffValue: diffVal,
-      ));
-    }
-
-    if (entries.isEmpty) {
-      entries.add(Gstr2bEntry(
-        id: 1,
-        supplierGstin: '27AABCT3421A1Z9',
-        supplierName: 'TechCorp Suppliers Pvt Ltd',
-        invoiceNumber: 'INV-2026-441',
-        invoiceDate: isoDate(DateTime.now()),
-        invoiceValue: 1333300,
-        taxableValue: 1093300,
-        igst: 0,
-        cgst: 120000,
-        sgst: 120000,
-        itcEligibility: 'Eligible',
-        matchStatus: 'Tax Mismatch',
-        diffTax: -20000,
-      ));
-      entries.add(Gstr2bEntry(
-        id: 2,
-        supplierGstin: '29ABCDE1234F1Z5',
-        supplierName: 'Mega Electronics Distributors',
-        invoiceNumber: 'ME-8902',
-        invoiceDate: isoDate(DateTime.now()),
-        invoiceValue: 10500000,
-        taxableValue: 8700000,
-        igst: 1800000,
-        cgst: 0,
-        sgst: 0,
-        itcEligibility: 'Eligible',
-        matchStatus: 'Value Mismatch',
-        diffValue: 500000,
-      ));
-      entries.add(Gstr2bEntry(
-        id: 3,
-        supplierGstin: '07AAACF8892L1Z2',
-        supplierName: 'Bharat Hardware Depot',
-        invoiceNumber: 'BH-1002',
-        invoiceDate: isoDate(DateTime.now()),
-        invoiceValue: 2500000,
-        taxableValue: 2118644,
-        igst: 0,
-        cgst: 190678,
-        sgst: 190678,
-        itcEligibility: 'Eligible',
-        matchStatus: 'Matched',
-      ));
-      entries.add(Gstr2bEntry(
-        id: 4,
-        supplierGstin: '33AABCP9910K1Z1',
-        supplierName: 'Southern Logistics & Cables',
-        invoiceNumber: 'SLC-402',
-        invoiceDate: isoDate(DateTime.now()),
-        invoiceValue: 1800000,
-        taxableValue: 1525424,
-        igst: 274576,
-        cgst: 0,
-        sgst: 0,
-        itcEligibility: 'Eligible',
-        matchStatus: 'Missing in 2B',
-      ));
-    }
-
-    return entries;
+    // GSTN portal statements are not imported or stored locally yet.
+    return const [];
   }
 
   Future<Gstr3bSummary> getGstr3bData(int businessId, {String? period, DateTime? from, DateTime? to}) async {

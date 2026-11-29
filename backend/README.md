@@ -26,6 +26,16 @@ npm run build
 npm start
 ```
 
+## Platform administrator access
+
+Public registration creates a business-owner account, not a platform administrator. After registering the intended admin user, promote that account from a trusted machine with direct database access:
+
+```bash
+npm run admin:promote -- admin@example.com
+```
+
+Only users with the persisted `admin` role can sign in to the platform admin console or access its APIs. Business owners remain scoped to their own business data.
+
 ## Verification
 
 ```bash

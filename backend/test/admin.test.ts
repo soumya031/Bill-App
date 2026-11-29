@@ -6,6 +6,7 @@ import { prisma } from '../src/services/db.js';
 test('Admin REST API Suite', async (t) => {
   const adminEmail = `admin-${Date.now()}@example.com`;
   let adminToken = '';
+  let ownerToken = '';
   let businessId = '';
 
   await t.test('POST /api/v1/auth/register creates an owner user', async () => {
@@ -23,10 +24,33 @@ test('Admin REST API Suite', async (t) => {
     const body = JSON.parse(res.body);
     assert.ok(body.token);
     assert.equal(body.user.role, 'owner');
-    adminToken = body.token;
+    ownerToken = body.token;
+  });
+
+  await t.test('business owners cannot use platform admin APIs', async () => {
+    const loginRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/login',
+      payload: {
+        email: adminEmail,
+        password: 'password123',
+      },
+    });
+    assert.equal(loginRes.statusCode, 403);
+
+    const overviewRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/admin/overview',
+      headers: { authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(overviewRes.statusCode, 403);
   });
 
   await t.test('POST /api/v1/admin/login authenticates admin user', async () => {
+    await prisma.user.update({
+      where: { email: adminEmail },
+      data: { role: 'admin' },
+    });
     const res = await app.inject({
       method: 'POST',
       url: '/api/v1/admin/login',
@@ -40,6 +64,7 @@ test('Admin REST API Suite', async (t) => {
     const body = JSON.parse(res.body);
     assert.ok(body.token);
     assert.equal(body.user.email, adminEmail);
+    adminToken = body.token;
   });
 
   await t.test('POST /api/v1/businesses creates a business for testing', async () => {
@@ -196,6 +221,8 @@ test('Admin REST API Suite', async (t) => {
     assert.equal(htmlRes.statusCode, 200);
     assert.ok(htmlRes.headers['content-type']?.includes('text/html'));
     assert.ok(htmlRes.body.includes('Billket Executive Cloud Admin'));
+    assert.ok(!htmlRes.body.includes('btn-fill-dev-creds'));
+    assert.ok(!htmlRes.body.includes('admin123'));
 
     // CSS stylesheet test
     const cssRes = await app.inject({
@@ -214,5 +241,6 @@ test('Admin REST API Suite', async (t) => {
     assert.equal(jsRes.statusCode, 200);
     assert.ok(jsRes.headers['content-type']?.includes('javascript'));
     assert.ok(jsRes.body.includes('Billket Executive Cloud Admin'));
+    assert.ok(!jsRes.body.includes('admin123'));
   });
 });

@@ -13,10 +13,14 @@ class Gstr3bScreen extends StatefulWidget {
     super.key,
     this.summary,
     this.period = 'Current Month',
+    this.fromDate,
+    this.toDate,
   });
 
   final GstTaxSummary? summary;
   final String period;
+  final DateTime? fromDate;
+  final DateTime? toDate;
 
   @override
   State<Gstr3bScreen> createState() => _Gstr3bScreenState();
@@ -25,6 +29,7 @@ class Gstr3bScreen extends StatefulWidget {
 class _Gstr3bScreenState extends State<Gstr3bScreen> {
   bool loading = true;
   Gstr3bSummary? gstr3b;
+  String? loadError;
 
   @override
   void initState() {
@@ -34,18 +39,39 @@ class _Gstr3bScreenState extends State<Gstr3bScreen> {
 
   Future<void> _load() async {
     final bizId = context.read<Session>().businessId;
-    if (bizId == null) return;
-    setState(() => loading = true);
+    if (bizId == null) {
+      if (mounted) {
+        setState(() {
+          loading = false;
+          loadError = 'Select a business to view GST report data.';
+        });
+      }
+      return;
+    }
+    setState(() {
+      loading = true;
+      loadError = null;
+    });
 
     try {
-      final s = await Repository.instance.getGstr3bData(bizId, period: widget.period);
+      final s = await Repository.instance.getGstr3bData(
+        bizId,
+        period: widget.period,
+        from: widget.fromDate,
+        to: widget.toDate,
+      );
       if (!mounted) return;
       setState(() {
         gstr3b = s;
         loading = false;
       });
-    } catch (_) {
-      if (mounted) setState(() => loading = false);
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          loadError = 'Could not load GSTR-3B data: $error';
+          loading = false;
+        });
+      }
     }
   }
 
@@ -93,7 +119,20 @@ class _Gstr3bScreenState extends State<Gstr3bScreen> {
       ),
       body: loading
           ? const Center(child: CircularProgressIndicator())
-          : ListView(
+          : loadError != null
+              ? Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Text(loadError!, textAlign: TextAlign.center),
+                      ),
+                      TextButton(onPressed: _load, child: const Text('Retry')),
+                    ],
+                  ),
+                )
+              : ListView(
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 40),
               children: [
                 // Period Banner

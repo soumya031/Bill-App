@@ -241,7 +241,14 @@ class _GstCenterScreenState extends State<GstCenterScreen> {
                           ),
                           onPressed: () => Navigator.push(
                             context,
-                            MaterialPageRoute(builder: (_) => Gstr3bScreen(summary: s, period: periodLabel)),
+                            MaterialPageRoute(
+                              builder: (_) => Gstr3bScreen(
+                                summary: s,
+                                period: periodLabel,
+                                fromDate: fromDate,
+                                toDate: toDate,
+                              ),
+                            ),
                           ),
                           child: const Text('Review 3B', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
                         ),
@@ -372,7 +379,7 @@ class _GstCenterScreenState extends State<GstCenterScreen> {
                               ),
                               const SizedBox(height: 4),
                               Text(
-                                'from ${formatPaise(s?.totalPurchasesTaxable ?? 0)} purchases',
+                                'Purchase tax is excluded until verified against GSTR-2B.',
                                 style: const TextStyle(fontSize: 11, color: StitchColors.textSecondary),
                               ),
                             ],
@@ -435,7 +442,12 @@ class _GstCenterScreenState extends State<GstCenterScreen> {
                         onTap: () => Navigator.push(
                           context,
                           MaterialPageRoute(
-                            builder: (_) => Gstr3bScreen(summary: s, period: periodLabel),
+                            builder: (_) => Gstr3bScreen(
+                              summary: s,
+                              period: periodLabel,
+                              fromDate: fromDate,
+                              toDate: toDate,
+                            ),
                           ),
                         ),
                       ),
