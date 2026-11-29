@@ -155,7 +155,7 @@ function initAuth() {
     // Fill credentials or register a local dev superadmin if none exists
     const emailInput = document.getElementById('login-email');
     const passInput = document.getElementById('login-password');
-    emailInput.value = 'admin@pricepilot.in';
+    emailInput.value = 'admin@billket.example';
     passInput.value = 'admin123';
 
     // Auto-create local admin if needed
@@ -165,7 +165,7 @@ function initAuth() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: 'Executive SuperAdmin',
-          email: 'admin@pricepilot.in',
+          email: 'admin@billket.example',
           password: 'admin123',
         }),
       });

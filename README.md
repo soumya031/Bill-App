@@ -2,7 +2,7 @@
 
 ### Billing, inventory, and business management that keeps working offline.
 
-Billket (also referred to as **PricePilot Bill**) is a Flutter business application for invoicing, inventory, payments, GST workflows, and financial reporting. The client stores day-to-day business data locally in SQLite; an optional Fastify service provides accounts, cloud sync, and an administration portal.
+Billket is a Flutter business application for invoicing, inventory, payments, GST workflows, and financial reporting. The client stores day-to-day business data locally in SQLite; an optional Fastify service provides accounts, cloud sync, and an administration portal.
 
 > **Project status:** Active development. Features and platform integrations are evolving; verify regulatory and accounting outputs before using them for official filings.
 

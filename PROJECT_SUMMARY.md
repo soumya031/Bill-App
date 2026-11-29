@@ -1,7 +1,7 @@
-# PricePilot Bill – Final Project Summary
+# Billket – Final Project Summary
 
 ## 1. Project Name
-PricePilot Bill
+Billket
 
 ## 2. Project Type
 Android-first billing and business management application for local commerce operations.
@@ -82,4 +82,4 @@ The following areas need continued engineering focus:
 The project is in a strong MVP-to-early-production stage with functional mobile workflows and a valid backend foundation. The system is ready for further engineering work focused on production persistence, real backend deployment, and end-to-end service integration.
 
 ## 11. Final Statement
-PricePilot Bill is a usable and scalable business billing solution for Android users, combining local operational reliability with a future-ready backend model for expansion into a full digital business platform.
+Billket is a usable and scalable business billing solution for Android users, combining local operational reliability with a future-ready backend model for expansion into a full digital business platform.

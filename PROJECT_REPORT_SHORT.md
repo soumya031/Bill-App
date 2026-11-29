@@ -1,7 +1,7 @@
-# PricePilot Bill – Executive Project Report
+# Billket – Executive Project Report
 
 ## 1. Overview
-PricePilot Bill is an Android-first business billing and accounting application designed for small and medium businesses. It helps users manage sales, purchases, inventory, expenses, customer and supplier records, payments, and reports from a single mobile-first workflow.
+Billket is an Android-first business billing and accounting application designed for small and medium businesses. It helps users manage sales, purchases, inventory, expenses, customer and supplier records, payments, and reports from a single mobile-first workflow.
 
 The application is built around a local-first architecture so business operations continue even without a live backend connection, while also supporting a clean API-based backend foundation for future synchronization, multi-device access, and remote business management.
 
@@ -100,4 +100,4 @@ It is well-positioned for the next phase of production engineering, including se
 ---
 
 ## 8. Final Conclusion
-PricePilot Bill is a practical and scalable Android billing platform for modern local businesses. It combines a mobile-first interface with robust business logic, local storage, and a future-ready backend foundation that supports real-world growth.
+Billket is a practical and scalable Android billing platform for modern local businesses. It combines a mobile-first interface with robust business logic, local storage, and a future-ready backend foundation that supports real-world growth.

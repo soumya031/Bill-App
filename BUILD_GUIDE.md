@@ -1,6 +1,6 @@
-# PricePilot Bill — Universal Multi-Platform Build Guide
+# Billket — Universal Multi-Platform Build Guide
 
-This comprehensive guide details step-by-step instructions for building and running **PricePilot Bill** across all supported devices and platforms (Android, Windows Desktop, Web, iOS/macOS, and Backend).
+This comprehensive guide details step-by-step instructions for building and running **Billket** across all supported devices and platforms (Android, Windows Desktop, Web, iOS/macOS, and Backend).
 
 ---
 
@@ -52,7 +52,7 @@ Ensure that the checks for your target platforms (Android, Windows, Chrome) show
 
 ## 3. Building for Android (Primary Mobile Target)
 
-PricePilot Bill is optimized for Android tablets and smartphones with offline-first local SQLite persistence.
+Billket is optimized for Android tablets and smartphones with offline-first local SQLite persistence.
 
 ### A. Run in Development (Live Device or Emulator)
 1. Connect your Android device via USB and enable **USB Debugging** (or start an Android emulator).
@@ -99,21 +99,21 @@ flutter build appbundle --release
 By default, Flutter creates a release APK signed with debug keys if no custom keystore is configured. To sign for production:
 1. Generate an upload keystore:
    ```bash
-   keytool -genkey -v -keystore pricepilot-release.jks -keyalg RSA -keysize 2048 -validity 10000 -alias upload
+   keytool -genkey -v -keystore billket-release.jks -keyalg RSA -keysize 2048 -validity 10000 -alias upload
    ```
 2. Create `app/android/key.properties` (this file is excluded from Git):
    ```properties
    storePassword=your_keystore_password
    keyPassword=your_key_password
    keyAlias=upload
-   storeFile=C:/path/to/pricepilot-release.jks
+   storeFile=C:/path/to/billket-release.jks
    ```
 
 ---
 
 ## 4. Building for Windows Desktop
 
-PricePilot Bill natively compiles to a high-performance 64-bit Windows desktop executable for billing counters and POS setups.
+Billket natively compiles to a high-performance 64-bit Windows desktop executable for billing counters and POS setups.
 
 ### A. Prerequisites
 - Install **Visual Studio 2022** (Community, Professional, or Enterprise).
@@ -153,7 +153,7 @@ To distribute to another Windows PC without developer tools:
 
 ## 5. Building for Web
 
-PricePilot Bill can run in any modern web browser.
+Billket can run in any modern web browser.
 
 ### A. Enable Web in Flutter
 ```bash

@@ -64,7 +64,7 @@ const invoiceSchema = z.object({
     dueDate: z.string().optional(),
     items: z.array(invoiceItemSchema),
 });
-app.get('/health', async () => ({ ok: true, service: 'pricepilot-bill-backend' }));
+app.get('/health', async () => ({ ok: true, service: 'billket-backend' }));
 app.post('/api/v1/auth/register', async (request, reply) => {
     const parsed = authRegisterSchema.safeParse(request.body);
     if (!parsed.success) {

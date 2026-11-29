@@ -1,6 +1,6 @@
-# PricePilot Bill Backend
+# Billket Backend
 
-Node.js + Fastify service for the PricePilot Bill mobile-first billing platform.
+Node.js + Fastify service for the Billket mobile-first billing platform.
 
 ## Tech stack
 

@@ -1,8 +1,8 @@
-# PricePilot Bill – Project Technical Report
+# Billket – Project Technical Report
 
 ## 1. Executive Summary
 
-PricePilot Bill is an Android-first business billing and accounting application designed for local commerce, inventory management, payment tracking, GST-aware invoicing, and financial reporting. The application is positioned as a lightweight digital ledger system for small and medium businesses, with a strong emphasis on offline usability, financial correctness, and business workflow continuity.
+Billket is an Android-first business billing and accounting application designed for local commerce, inventory management, payment tracking, GST-aware invoicing, and financial reporting. The application is positioned as a lightweight digital ledger system for small and medium businesses, with a strong emphasis on offline usability, financial correctness, and business workflow continuity.
 
 The system has been structured in a way that supports both local-first operation and future backend-driven synchronization. The current architecture combines a Flutter mobile client with a local SQLite repository for business logic and an API-ready backend foundation for remote services, authentication, and sync operations.
 
@@ -289,7 +289,7 @@ The project is at a strong MVP-to-early-production stage. It has:
 
 ## 10. Conclusion
 
-PricePilot Bill is a practical, business-oriented billing application with a clean mobile-first design and a backend-ready architecture that can evolve from a local SQLite application into a robust cloud service. The project has already established its domain model, data integrity practices, and backend service foundation in a compact and maintainable way.
+Billket is a practical, business-oriented billing application with a clean mobile-first design and a backend-ready architecture that can evolve from a local SQLite application into a robust cloud service. The project has already established its domain model, data integrity practices, and backend service foundation in a compact and maintainable way.
 
 The implementation approach emphasizes:
 

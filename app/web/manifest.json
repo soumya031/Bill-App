@@ -1,11 +1,11 @@
 {
-    "name": "pricepilot_bill",
-    "short_name": "pricepilot_bill",
+    "name": "Billket",
+    "short_name": "Billket",
     "start_url": ".",
     "display": "standalone",
     "background_color": "#0175C2",
     "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
+    "description": "Billket business billing application.",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [
