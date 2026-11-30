@@ -16,6 +16,7 @@ class AppDatabase {
           defaultTargetPlatform == TargetPlatform.iOS);
 
   Future<Database> get database async {
+    if (_db != null) return _db!;
     if (kIsWeb) return _connectWeb();
     if (_supportsSqlite) return _connect();
     return _connectFfi();
@@ -51,6 +52,21 @@ class AppDatabase {
     return _db!;
   }
 
+  static Future<void> _addColumnIfNotExists(
+    Database db,
+    String table,
+    String column,
+    String typeDefinition,
+  ) async {
+    try {
+      final info = await db.rawQuery('PRAGMA table_info($table)');
+      final exists = info.any((col) => col['name'] == column);
+      if (!exists) {
+        await db.execute('ALTER TABLE $table ADD COLUMN $column $typeDefinition;');
+      }
+    } catch (_) {}
+  }
+
   static Future<void> _migrate(Database db) async {
     try {
       await db.execute('ALTER TABLE businesses ADD COLUMN upi_id TEXT;');
@@ -77,16 +93,233 @@ class AppDatabase {
       ''');
     } catch (_) {}
     try {
+      await _addColumnIfNotExists(db, 'products', 'barcode_enabled', 'INTEGER DEFAULT 0');
+      await db.execute("UPDATE products SET barcode_enabled = 1 WHERE barcode IS NOT NULL AND TRIM(barcode) != '';");
+    } catch (_) {}
+    try {
       await db.execute('ALTER TABLE bank_accounts ADD COLUMN ifsc TEXT;');
     } catch (_) {}
     try {
       await db.execute("ALTER TABLE bank_accounts ADD COLUMN account_type TEXT DEFAULT 'Current';");
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE quotations ADD COLUMN is_proforma INTEGER DEFAULT 0;');
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE quotation_items ADD COLUMN discount_percent REAL DEFAULT 0;');
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE quotation_items ADD COLUMN unit TEXT;');
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE businesses ADD COLUMN invoice_phone TEXT;');
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE businesses ADD COLUMN invoice_email TEXT;');
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE businesses ADD COLUMN terms_sales TEXT;');
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE businesses ADD COLUMN terms_quotation TEXT;');
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE businesses ADD COLUMN terms_purchase TEXT;');
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE businesses ADD COLUMN terms_challan TEXT;');
+    } catch (_) {}
+    try {
+      await db.execute("ALTER TABLE businesses ADD COLUMN signature_text TEXT DEFAULT 'Authorised Signatory';");
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE businesses ADD COLUMN show_empty_signature_box INTEGER DEFAULT 1;');
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE businesses ADD COLUMN show_payment_qr INTEGER DEFAULT 1;');
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE businesses ADD COLUMN bank_account_id INTEGER;');
+    } catch (_) {}
+    try {
+      await db.execute("ALTER TABLE businesses ADD COLUMN quotation_prefix TEXT DEFAULT 'EST';");
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE businesses ADD COLUMN quotation_sequence INTEGER DEFAULT 0;');
+    } catch (_) {}
+    try {
+      await db.execute("ALTER TABLE businesses ADD COLUMN purchase_prefix TEXT DEFAULT 'PUR';");
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE businesses ADD COLUMN purchase_sequence INTEGER DEFAULT 0;');
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE delivery_challans ADD COLUMN invoice_id INTEGER;');
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE delivery_challans ADD COLUMN invoice_number TEXT;');
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE delivery_challans ADD COLUMN vehicle_no TEXT;');
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE delivery_challans ADD COLUMN notes TEXT;');
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE delivery_challan_items ADD COLUMN price INTEGER DEFAULT 0;');
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE delivery_challan_items ADD COLUMN unit TEXT;');
+    } catch (_) {}
+    try {
+      await db.execute('''
+        CREATE TABLE IF NOT EXISTS purchase_items (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          purchase_id INTEGER NOT NULL,
+          product_id INTEGER,
+          name TEXT NOT NULL,
+          quantity REAL DEFAULT 1,
+          price INTEGER DEFAULT 0,
+          tax INTEGER DEFAULT 0,
+          unit TEXT DEFAULT 'pc'
+        );
+      ''');
+    } catch (_) {}
+    try {
+      await db.execute('''
+        CREATE TABLE IF NOT EXISTS staff_members (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          business_id INTEGER NOT NULL,
+          name TEXT NOT NULL,
+          phone TEXT NOT NULL,
+          email TEXT,
+          role TEXT NOT NULL,
+          pin TEXT,
+          is_active INTEGER DEFAULT 1,
+          created_at TEXT NOT NULL
+        );
+      ''');
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE products ADD COLUMN expiry_date TEXT;');
+    } catch (_) {}
+    try {
+      await db.execute('UPDATE businesses SET allow_negative_stock = 1 WHERE allow_negative_stock = 0 OR allow_negative_stock IS NULL;');
+    } catch (_) {}
+
+    // Commercial Invoice Overhaul Migration (Idempotent)
+    await _addColumnIfNotExists(db, 'invoices', 'billing_address', 'TEXT');
+    await _addColumnIfNotExists(db, 'invoices', 'customer_phone', 'TEXT');
+    await _addColumnIfNotExists(db, 'invoices', 'customer_gstin', 'TEXT');
+    await _addColumnIfNotExists(db, 'quotations', 'billing_address', 'TEXT');
+    await _addColumnIfNotExists(db, 'sales_orders', 'billing_address', 'TEXT');
+    await _addColumnIfNotExists(db, 'delivery_challans', 'billing_address', 'TEXT');
+    await _addColumnIfNotExists(db, 'invoices', 'ship_to_name', 'TEXT');
+    await _addColumnIfNotExists(db, 'invoices', 'ship_to_address', 'TEXT');
+    await _addColumnIfNotExists(db, 'invoices', 'ship_to_state', 'TEXT');
+    await _addColumnIfNotExists(db, 'invoices', 'ship_to_pincode', 'TEXT');
+    await _addColumnIfNotExists(db, 'invoices', 'place_of_supply', 'TEXT');
+    await _addColumnIfNotExists(db, 'invoices', 'po_number', 'TEXT');
+    await _addColumnIfNotExists(db, 'invoices', 'po_date', 'TEXT');
+    await _addColumnIfNotExists(db, 'invoices', 'vehicle_number', 'TEXT');
+    await _addColumnIfNotExists(db, 'invoices', 'eway_bill_number', 'TEXT');
+    await _addColumnIfNotExists(db, 'invoices', 'lr_rr_number', 'TEXT');
+    await _addColumnIfNotExists(db, 'invoices', 'reverse_charge', 'INTEGER DEFAULT 0');
+    await _addColumnIfNotExists(db, 'invoices', 'custom_fields_json', "TEXT DEFAULT '{}'");
+    await _addColumnIfNotExists(db, 'invoices', 'charges_json', "TEXT DEFAULT '[]'");
+    await _addColumnIfNotExists(db, 'invoice_items', 'unit', 'TEXT');
+
+    try {
+      await db.execute('''
+        CREATE TABLE IF NOT EXISTS invoice_customization_settings (
+          id TEXT PRIMARY KEY,
+          business_id INTEGER NOT NULL,
+          theme_style TEXT NOT NULL DEFAULT 'classic_grid',
+          primary_color_hex TEXT NOT NULL DEFAULT '#1E3A8A',
+          show_hsn_column INTEGER NOT NULL DEFAULT 1,
+          show_unit_column INTEGER NOT NULL DEFAULT 1,
+          show_discount_column INTEGER NOT NULL DEFAULT 1,
+          show_tax_column INTEGER NOT NULL DEFAULT 1,
+          show_hsn_summary_table INTEGER NOT NULL DEFAULT 1,
+          show_bank_details INTEGER NOT NULL DEFAULT 1,
+          show_upi_qr INTEGER NOT NULL DEFAULT 1,
+          show_signature_box INTEGER NOT NULL DEFAULT 1,
+          show_ship_to INTEGER NOT NULL DEFAULT 1,
+          show_po_details INTEGER NOT NULL DEFAULT 0,
+          show_vehicle_details INTEGER NOT NULL DEFAULT 0,
+          show_pan INTEGER NOT NULL DEFAULT 1,
+          show_phone INTEGER NOT NULL DEFAULT 1,
+          show_email INTEGER NOT NULL DEFAULT 1,
+          show_address INTEGER NOT NULL DEFAULT 1,
+          show_gstin INTEGER NOT NULL DEFAULT 1,
+          show_terms INTEGER NOT NULL DEFAULT 1,
+          show_declaration INTEGER NOT NULL DEFAULT 1,
+          bank_qr_placement TEXT NOT NULL DEFAULT 'left',
+          signature_placement TEXT NOT NULL DEFAULT 'right',
+          logo_placement TEXT NOT NULL DEFAULT 'left',
+          signature_image_path TEXT,
+          declaration_text TEXT NOT NULL DEFAULT 'We declare that this invoice shows the actual price of the goods/services described and that all particulars are true and correct.',
+          custom_title_override TEXT,
+          business_name_override TEXT,
+          updated_at TEXT NOT NULL
+        );
+      ''');
+    } catch (_) {}
+    await _addColumnIfNotExists(db, 'invoice_customization_settings', 'show_email', 'INTEGER NOT NULL DEFAULT 1');
+    await _addColumnIfNotExists(db, 'invoice_customization_settings', 'show_address', 'INTEGER NOT NULL DEFAULT 1');
+    await _addColumnIfNotExists(db, 'invoice_customization_settings', 'show_gstin', 'INTEGER NOT NULL DEFAULT 1');
+    await _addColumnIfNotExists(db, 'invoice_customization_settings', 'show_terms', 'INTEGER NOT NULL DEFAULT 1');
+    await _addColumnIfNotExists(db, 'invoice_customization_settings', 'show_declaration', 'INTEGER NOT NULL DEFAULT 1');
+    await _addColumnIfNotExists(db, 'invoice_customization_settings', 'bank_qr_placement', "TEXT NOT NULL DEFAULT 'left'");
+    await _addColumnIfNotExists(db, 'invoice_customization_settings', 'signature_placement', "TEXT NOT NULL DEFAULT 'right'");
+    await _addColumnIfNotExists(db, 'invoice_customization_settings', 'business_name_override', 'TEXT');
+
+    await _addColumnIfNotExists(db, 'businesses', 'subscription_tier', "TEXT DEFAULT 'free'");
+    await _addColumnIfNotExists(db, 'businesses', 'subscription_status', "TEXT DEFAULT 'active'");
+    await _addColumnIfNotExists(db, 'businesses', 'subscription_expires_at', 'TEXT');
+
+    await _addColumnIfNotExists(db, 'sales_order_items', 'unit', 'TEXT');
+    await _addColumnIfNotExists(db, 'sales_order_items', 'gst_rate', 'INTEGER DEFAULT 0');
+    await _addColumnIfNotExists(db, 'sales_order_items', 'taxable', 'INTEGER DEFAULT 0');
+    await _addColumnIfNotExists(db, 'sales_order_items', 'tax', 'INTEGER DEFAULT 0');
+    await _addColumnIfNotExists(db, 'sales_order_items', 'discount', 'INTEGER DEFAULT 0');
+    await _addColumnIfNotExists(db, 'sales_order_items', 'hsn', 'TEXT');
+
+    await _addColumnIfNotExists(db, 'purchase_order_items', 'unit', 'TEXT');
+    await _addColumnIfNotExists(db, 'purchase_order_items', 'gst_rate', 'INTEGER DEFAULT 0');
+    await _addColumnIfNotExists(db, 'purchase_order_items', 'taxable', 'INTEGER DEFAULT 0');
+    await _addColumnIfNotExists(db, 'purchase_order_items', 'tax', 'INTEGER DEFAULT 0');
+    await _addColumnIfNotExists(db, 'purchase_order_items', 'discount', 'INTEGER DEFAULT 0');
+    await _addColumnIfNotExists(db, 'purchase_order_items', 'hsn', 'TEXT');
+
+    await _addColumnIfNotExists(db, 'purchase_items', 'taxable', 'INTEGER DEFAULT 0');
+    await _addColumnIfNotExists(db, 'purchase_items', 'discount', 'INTEGER DEFAULT 0');
+    await _addColumnIfNotExists(db, 'purchase_items', 'hsn', 'TEXT');
+
+    try {
+      await db.execute('''
+        CREATE TABLE IF NOT EXISTS subscription_orders (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          order_id TEXT NOT NULL UNIQUE,
+          tier TEXT NOT NULL,
+          amount INTEGER NOT NULL,
+          currency TEXT NOT NULL DEFAULT 'INR',
+          status TEXT NOT NULL DEFAULT 'created',
+          payment_id TEXT UNIQUE,
+          signature TEXT,
+          created_at TEXT NOT NULL,
+          paid_at TEXT
+        );
+      ''');
     } catch (_) {}
   }
 
   /// Lets tests drive the real repository against an in-memory database.
   @visibleForTesting
   void useDatabaseForTesting(Database db) => _db = db;
+
+  @visibleForTesting
+  Future<void> migrateForTesting(Database db) => _migrate(db);
 
   Future<void> createSchema(Database db, int version) async {
     await db.execute('''
@@ -112,9 +345,26 @@ class AppDatabase {
         composition_scheme INTEGER DEFAULT 0,
         invoice_prefix TEXT DEFAULT 'INV',
         invoice_sequence INTEGER DEFAULT 0,
-        allow_negative_stock INTEGER DEFAULT 0,
+        allow_negative_stock INTEGER DEFAULT 1,
         fy_start TEXT DEFAULT '2026-04-01',
-        currency TEXT DEFAULT 'INR'
+        currency TEXT DEFAULT 'INR',
+        invoice_phone TEXT,
+        invoice_email TEXT,
+        terms_sales TEXT,
+        terms_quotation TEXT,
+        terms_purchase TEXT,
+        terms_challan TEXT,
+        signature_text TEXT DEFAULT 'Authorised Signatory',
+        show_empty_signature_box INTEGER DEFAULT 1,
+        show_payment_qr INTEGER DEFAULT 1,
+        bank_account_id INTEGER,
+        quotation_prefix TEXT DEFAULT 'EST',
+        quotation_sequence INTEGER DEFAULT 0,
+        purchase_prefix TEXT DEFAULT 'PUR',
+        purchase_sequence INTEGER DEFAULT 0,
+        subscription_tier TEXT DEFAULT 'free',
+        subscription_status TEXT DEFAULT 'active',
+        subscription_expires_at TEXT
       )
     ''');
 
@@ -191,6 +441,8 @@ class AppDatabase {
         has_serial INTEGER DEFAULT 0,
         image_path TEXT,
         description TEXT,
+        expiry_date TEXT,
+        barcode_enabled INTEGER DEFAULT 0,
         inactive INTEGER DEFAULT 0
       )
     ''');
@@ -202,6 +454,9 @@ class AppDatabase {
         number TEXT NOT NULL,
         customer_id INTEGER,
         customer_name TEXT,
+        billing_address TEXT,
+        customer_phone TEXT,
+        customer_gstin TEXT,
         date TEXT NOT NULL,
         due_date TEXT,
         gst_type TEXT DEFAULT 'gst',
@@ -219,7 +474,20 @@ class AppDatabase {
         amount_paid INTEGER DEFAULT 0,
         payment_mode TEXT,
         status TEXT DEFAULT 'Finalized',
-        notes TEXT
+        notes TEXT,
+        ship_to_name TEXT,
+        ship_to_address TEXT,
+        ship_to_state TEXT,
+        ship_to_pincode TEXT,
+        place_of_supply TEXT,
+        po_number TEXT,
+        po_date TEXT,
+        vehicle_number TEXT,
+        eway_bill_number TEXT,
+        lr_rr_number TEXT,
+        reverse_charge INTEGER DEFAULT 0,
+        custom_fields_json TEXT DEFAULT '{}',
+        charges_json TEXT DEFAULT '[]'
       )
     ''');
 
@@ -239,7 +507,8 @@ class AppDatabase {
         discount INTEGER DEFAULT 0,
         discount_percent REAL DEFAULT 0,
         taxable INTEGER DEFAULT 0,
-        tax INTEGER DEFAULT 0
+        tax INTEGER DEFAULT 0,
+        unit TEXT
       )
     ''');
 
@@ -324,6 +593,9 @@ class AppDatabase {
         number TEXT NOT NULL,
         customer_id INTEGER,
         customer_name TEXT,
+        billing_address TEXT,
+        customer_phone TEXT,
+        customer_gstin TEXT,
         date TEXT NOT NULL,
         expiry_date TEXT,
         gst_type TEXT DEFAULT 'gst',
@@ -335,7 +607,8 @@ class AppDatabase {
         igst INTEGER DEFAULT 0,
         total INTEGER DEFAULT 0,
         status TEXT DEFAULT 'Open',
-        notes TEXT
+        notes TEXT,
+        is_proforma INTEGER DEFAULT 0
       )
     ''');
 
@@ -353,8 +626,10 @@ class AppDatabase {
         quantity REAL DEFAULT 0,
         price INTEGER DEFAULT 0,
         discount INTEGER DEFAULT 0,
+        discount_percent REAL DEFAULT 0,
         taxable INTEGER DEFAULT 0,
-        tax INTEGER DEFAULT 0
+        tax INTEGER DEFAULT 0,
+        unit TEXT
       )
     ''');
 
@@ -399,6 +674,9 @@ class AppDatabase {
         number TEXT NOT NULL,
         customer_id INTEGER,
         customer_name TEXT,
+        billing_address TEXT,
+        customer_phone TEXT,
+        customer_gstin TEXT,
         date TEXT NOT NULL,
         due_date TEXT,
         status TEXT DEFAULT 'Pending',
@@ -414,7 +692,13 @@ class AppDatabase {
         product_id INTEGER,
         name TEXT,
         quantity REAL DEFAULT 0,
-        price INTEGER DEFAULT 0
+        price INTEGER DEFAULT 0,
+        unit TEXT,
+        gst_rate INTEGER DEFAULT 0,
+        taxable INTEGER DEFAULT 0,
+        tax INTEGER DEFAULT 0,
+        discount INTEGER DEFAULT 0,
+        hsn TEXT
       )
     ''');
 
@@ -440,7 +724,29 @@ class AppDatabase {
         product_id INTEGER,
         name TEXT,
         quantity REAL DEFAULT 0,
-        price INTEGER DEFAULT 0
+        price INTEGER DEFAULT 0,
+        unit TEXT,
+        gst_rate INTEGER DEFAULT 0,
+        taxable INTEGER DEFAULT 0,
+        tax INTEGER DEFAULT 0,
+        discount INTEGER DEFAULT 0,
+        hsn TEXT
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE purchase_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        purchase_id INTEGER NOT NULL,
+        product_id INTEGER,
+        name TEXT NOT NULL,
+        quantity REAL DEFAULT 1,
+        price INTEGER DEFAULT 0,
+        tax INTEGER DEFAULT 0,
+        taxable INTEGER DEFAULT 0,
+        discount INTEGER DEFAULT 0,
+        unit TEXT DEFAULT 'pc',
+        hsn TEXT
       )
     ''');
 
@@ -451,10 +757,17 @@ class AppDatabase {
         number TEXT NOT NULL,
         customer_id INTEGER,
         customer_name TEXT,
+        billing_address TEXT,
+        customer_phone TEXT,
+        customer_gstin TEXT,
         date TEXT NOT NULL,
         address TEXT,
         transport_details TEXT,
-        status TEXT DEFAULT 'Pending'
+        status TEXT DEFAULT 'Pending',
+        invoice_id INTEGER,
+        invoice_number TEXT,
+        vehicle_no TEXT,
+        notes TEXT
       )
     ''');
 
@@ -464,7 +777,9 @@ class AppDatabase {
         challan_id INTEGER NOT NULL,
         product_id INTEGER,
         name TEXT,
-        quantity REAL DEFAULT 0
+        quantity REAL DEFAULT 0,
+        price INTEGER DEFAULT 0,
+        unit TEXT
       )
     ''');
 
@@ -555,6 +870,55 @@ class AppDatabase {
         synced_at TEXT
       )
     ''');
+
+    await db.execute('''
+      CREATE TABLE staff_members (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        business_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        phone TEXT NOT NULL,
+        email TEXT,
+        role TEXT NOT NULL,
+        pin TEXT,
+        is_active INTEGER DEFAULT 1,
+        created_at TEXT NOT NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS invoice_customization_settings (
+        id TEXT PRIMARY KEY,
+        business_id INTEGER NOT NULL,
+        theme_style TEXT NOT NULL DEFAULT 'classic_grid',
+        primary_color_hex TEXT NOT NULL DEFAULT '#1E3A8A',
+        show_hsn_column INTEGER NOT NULL DEFAULT 1,
+        show_unit_column INTEGER NOT NULL DEFAULT 1,
+        show_discount_column INTEGER NOT NULL DEFAULT 1,
+        show_tax_column INTEGER NOT NULL DEFAULT 1,
+        show_hsn_summary_table INTEGER NOT NULL DEFAULT 1,
+        show_bank_details INTEGER NOT NULL DEFAULT 1,
+        show_upi_qr INTEGER NOT NULL DEFAULT 1,
+        show_signature_box INTEGER NOT NULL DEFAULT 1,
+        show_ship_to INTEGER NOT NULL DEFAULT 1,
+        show_po_details INTEGER NOT NULL DEFAULT 0,
+        show_vehicle_details INTEGER NOT NULL DEFAULT 0,
+        show_pan INTEGER NOT NULL DEFAULT 1,
+        show_phone INTEGER NOT NULL DEFAULT 1,
+        show_email INTEGER NOT NULL DEFAULT 1,
+        show_address INTEGER NOT NULL DEFAULT 1,
+        show_gstin INTEGER NOT NULL DEFAULT 1,
+        show_terms INTEGER NOT NULL DEFAULT 1,
+        show_declaration INTEGER NOT NULL DEFAULT 1,
+        bank_qr_placement TEXT NOT NULL DEFAULT 'left',
+        signature_placement TEXT NOT NULL DEFAULT 'right',
+        logo_placement TEXT NOT NULL DEFAULT 'left',
+        signature_image_path TEXT,
+        declaration_text TEXT NOT NULL DEFAULT 'We declare that this invoice shows the actual price of the goods/services described and that all particulars are true and correct.',
+        custom_title_override TEXT,
+        business_name_override TEXT,
+        updated_at TEXT NOT NULL
+      )
+    ''');
   }
 
   void resetConnection() {
@@ -576,6 +940,7 @@ class AppDatabase {
     final db = await database;
     await db.delete('sync_queue');
     await db.delete('ledger');
+    await db.delete('invoice_customization_settings');
     await db.delete('invoice_items');
     await db.delete('invoices');
     await db.delete('stock_moves');

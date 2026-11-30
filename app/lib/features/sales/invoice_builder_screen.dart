@@ -1,13 +1,16 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/billing_engine.dart';
 import '../../core/dates.dart';
+import '../../core/gst_service.dart';
 import '../../core/money.dart';
 import '../../core/models.dart';
 import '../../core/session.dart';
+import '../../core/units.dart';
 import '../../data/repositories.dart';
 import '../../theme/stitch_theme.dart';
 import '../../utils/widgets.dart';
@@ -15,10 +18,17 @@ import '../customers/customer_form.dart';
 import '../inventory/product_form.dart';
 import '../inventory/multi_product_picker_sheet.dart';
 import 'barcode_scanner_screen.dart';
+import 'hardware_scanner_dialog.dart';
+import '../../core/physical_barcode_scanner.dart';
+import '../../core/subscription_service.dart';
+import '../subscription/upgrade_paywall_sheet.dart';
+import 'invoice_detail_screen.dart';
+import '../../core/compliance_service.dart';
 
 class InvoiceBuilderScreen extends StatefulWidget {
-  const InvoiceBuilderScreen({super.key, this.customerId});
+  const InvoiceBuilderScreen({super.key, this.customerId, this.existingInvoiceId});
   final int? customerId;
+  final int? existingInvoiceId;
   @override
   State<InvoiceBuilderScreen> createState() => _InvoiceBuilderScreenState();
 }
@@ -31,21 +41,24 @@ class _LineEdit {
     required this.discountPercent,
     required this.gstRate,
     required this.taxIncluded,
+    this.unit,
     this.batch,
     this.serial,
   });
-  final Product product;
+  Product product;
   double qty;
   int price;
   double discountPercent;
   int gstRate;
   bool taxIncluded;
+  String? unit;
   String? batch;
   String? serial;
 }
 
 class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
   List<_LineEdit> lines = [];
+  List<InvoiceCharge> charges = [];
   Business? business;
   List<Customer>? customers;
   List<Product>? products;
@@ -57,29 +70,83 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
   double invoiceDiscountValue = 0;
   bool saving = false;
   bool _checkedDraft = false;
+  String? invoiceNumber;
+  String invoiceDate = todayIso();
+  int? initialAmountPaid;
+  String? initialPaymentMode;
+  String? existingNotes;
+
+  // Billing Address ("Bill To")
+  final billingAddressController = TextEditingController();
+  final customerPhoneController = TextEditingController();
+  final customerGstinController = TextEditingController();
+
+  // Shipping Address ("Ship To")
+  bool shipToDifferent = false;
+  final shipToNameController = TextEditingController();
+  final shipToAddressController = TextEditingController();
+  String? shipToState;
+  final shipToPincodeController = TextEditingController();
+
+  // Transport & Statutory Metadata
+  String? placeOfSupply;
+  bool manualPosOverride = false;
+  final vehicleNoController = TextEditingController();
+  final ewayBillNoController = TextEditingController();
+  bool verifyingEway = false;
+  EWayBillVerificationResult? ewayVerification;
+  final lrRrNoController = TextEditingController();
+  final poNumberController = TextEditingController();
+  String? poDate;
+
+  // Tax Mode & Reverse Charge
+  bool reverseCharge = false;
+  bool? manualIntraStateOverride;
+
+  @override
+  void dispose() {
+    billingAddressController.dispose();
+    customerPhoneController.dispose();
+    customerGstinController.dispose();
+    shipToNameController.dispose();
+    shipToAddressController.dispose();
+    shipToPincodeController.dispose();
+    vehicleNoController.dispose();
+    ewayBillNoController.dispose();
+    lrRrNoController.dispose();
+    poNumberController.dispose();
+    super.dispose();
+  }
 
   QuoteResult? get quote => _quoteFor();
 
-  QuoteResult? _quoteFor({bool? intraStateOverride}) =>
-      lines.isEmpty ? null : BillingEngine.calculateQuote(
-            lines: lines.map((l) => LineCalcInput(
-              quantity: l.qty,
-              price: l.price,
-              discountPercent: l.discountPercent,
-              gstRate: l.gstRate,
-              taxIncluded: l.taxIncluded,
-            )).toList(),
-            invoiceDiscount: invoiceDiscountType == 'percent'
-                ? InvoiceDiscountInput.percent(invoiceDiscountValue)
-                : invoiceDiscountType == 'flat'
-                    ? InvoiceDiscountInput.flat(invoiceDiscountValue)
-                    : const InvoiceDiscountInput.none(),
-            gstEnabled: business?.taxRegistered ?? false,
-            businessTaxRegistered: business?.taxRegistered ?? false,
-            businessState: _clean(business?.state),
-            customerState: _clean(customerState),
-            intraStateOverride: intraStateOverride,
-          );
+  QuoteResult? _quoteFor({bool? intraStateOverride}) {
+    if (lines.isEmpty && charges.isEmpty) return null;
+    final hasTaxable = lines.any((l) => l.gstRate > 0) || charges.any((c) => c.gstRate > 0);
+    final isTaxReg = (business?.taxRegistered ?? false) || hasTaxable;
+    final effectivePos = placeOfSupply ?? (shipToDifferent ? shipToState : (customerState ?? business?.state));
+
+    return BillingEngine.calculateQuote(
+      lines: lines.map((l) => LineCalcInput(
+        quantity: l.qty,
+        price: l.price,
+        discountPercent: l.discountPercent,
+        gstRate: l.gstRate,
+        taxIncluded: l.taxIncluded,
+      )).toList(),
+      charges: charges,
+      invoiceDiscount: invoiceDiscountType == 'percent'
+          ? InvoiceDiscountInput.percent(invoiceDiscountValue)
+          : invoiceDiscountType == 'flat'
+              ? InvoiceDiscountInput.flat(invoiceDiscountValue)
+              : const InvoiceDiscountInput.none(),
+      gstEnabled: isTaxReg,
+      businessTaxRegistered: isTaxReg,
+      businessState: _clean(business?.state),
+      customerState: _clean(effectivePos),
+      intraStateOverride: manualIntraStateOverride ?? intraStateOverride,
+    );
+  }
 
   Future<void> _load() async {
     final businessId = context.read<Session>().businessId;
@@ -94,6 +161,116 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
       customers = custs;
       products = prods;
     });
+
+    if (widget.existingInvoiceId != null) {
+      final inv = await repo.invoice(businessId, widget.existingInvoiceId!);
+      if (inv != null && mounted) {
+        Customer? matchedCust;
+        if (inv.customerId != null && custs.isNotEmpty) {
+          for (final c in custs) {
+            if (c.id == inv.customerId) {
+              matchedCust = c;
+              break;
+            }
+          }
+        }
+
+        final existingLines = <_LineEdit>[];
+        final existingCharges = <InvoiceCharge>[...inv.charges];
+        for (final l in inv.lines) {
+          if (l.productId == null &&
+              (l.name.toLowerCase().contains('tcs') ||
+                  l.name.toLowerCase().contains('delivery') ||
+                  l.name.toLowerCase().contains('shipping') ||
+                  l.name.toLowerCase().contains('packaging') ||
+                  l.name.toLowerCase().contains('charge'))) {
+            existingCharges.add(InvoiceCharge(
+              name: l.name,
+              amount: l.taxable,
+              gstRate: l.gstRate,
+              hsn: l.hsn,
+              chargeType: l.name.toLowerCase().contains('tcs') ? 'tcs' : 'charge',
+            ));
+            continue;
+          }
+          Product? prod;
+          if (l.productId != null && prods.isNotEmpty) {
+            for (final p in prods) {
+              if (p.id == l.productId) {
+                prod = p;
+                break;
+              }
+            }
+          }
+          prod ??= Product(
+            id: l.productId,
+            name: l.name,
+            hsn: l.hsn,
+            salePrice: l.price,
+            gstRate: l.gstRate,
+            taxIncluded: false,
+          );
+
+          final isIncl = prod.taxIncluded || (l.tax > 0 && (l.taxable + l.tax) == (l.price * l.quantity).round());
+          existingLines.add(_LineEdit(
+            product: prod,
+            qty: l.quantity,
+            price: l.price,
+            discountPercent: l.discountPercent,
+            gstRate: l.gstRate,
+            taxIncluded: isIncl,
+            unit: l.unit ?? prod.unit,
+            batch: l.batchNumber,
+            serial: l.serialNumber,
+          ));
+        }
+
+        setState(() {
+          invoiceNumber = inv.number;
+          invoiceDate = inv.date;
+          dueDate = inv.dueDate;
+          customerId = inv.customerId;
+          customerName = inv.customerName;
+          customerState = _clean(matchedCust?.state);
+          billingAddressController.text = inv.billingAddress ?? matchedCust?.billingAddress ?? matchedCust?.address ?? '';
+          customerPhoneController.text = inv.customerPhone ?? matchedCust?.phone ?? '';
+          customerGstinController.text = inv.customerGstin ?? matchedCust?.gstin ?? '';
+          shipToNameController.text = inv.shipToName ?? inv.customerName ?? matchedCust?.name ?? '';
+          shipToAddressController.text = inv.shipToAddress ?? matchedCust?.shippingAddress ?? matchedCust?.billingAddress ?? matchedCust?.address ?? '';
+          shipToState = inv.shipToState ?? matchedCust?.state;
+          shipToPincodeController.text = inv.shipToPincode ?? matchedCust?.pin ?? '';
+          shipToDifferent = (inv.shipToAddress != null &&
+              inv.shipToAddress!.isNotEmpty &&
+              inv.shipToAddress != billingAddressController.text);
+          placeOfSupply = inv.placeOfSupply;
+          manualPosOverride = inv.placeOfSupply != null;
+          vehicleNoController.text = inv.vehicleNumber ?? '';
+          ewayBillNoController.text = inv.ewayBillNumber ?? '';
+          lrRrNoController.text = inv.lrRrNumber ?? '';
+          poNumberController.text = inv.poNumber ?? '';
+          poDate = inv.poDate;
+          reverseCharge = inv.reverseCharge;
+          invoiceDiscountType = inv.discountType ?? (inv.discountRate > 0 ? 'percent' : 'flat');
+          invoiceDiscountValue = inv.discountRate > 0 ? inv.discountRate : (inv.discount / 100.0);
+          initialAmountPaid = inv.amountPaid;
+          initialPaymentMode = inv.paymentMode;
+          existingNotes = inv.notes;
+          lines = existingLines;
+          charges = existingCharges;
+        });
+        return;
+      }
+    }
+
+    if (widget.existingInvoiceId == null && (invoiceNumber == null || invoiceNumber!.isEmpty)) {
+      if (biz != null) {
+        final nextNum = await repo.peekNextInvoiceNumber(businessId, biz.invoicePrefix);
+        setState(() {
+          invoiceNumber = nextNum;
+        });
+      }
+    }
+
     if (widget.customerId != null) {
       for (final c in custs) {
         if (c.id == widget.customerId) {
@@ -107,23 +284,115 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
     }
   }
 
+  Future<void> _editInvoiceNumber() async {
+    final businessId = context.read<Session>().businessId;
+    if (businessId == null) return;
+    final controller = TextEditingController(text: invoiceNumber ?? '');
+    String? validationError;
+
+    final updated = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          title: const Row(
+            children: [
+              Icon(Icons.edit_note_rounded, color: StitchColors.primary),
+              SizedBox(width: 8),
+              Text('Edit Invoice Number', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
+            ],
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Enter a custom invoice number for this bill:', style: TextStyle(fontSize: 13, color: StitchColors.textSecondary)),
+              const SizedBox(height: 12),
+              TextField(
+                controller: controller,
+                autofocus: true,
+                textCapitalization: TextCapitalization.characters,
+                decoration: inputDecoration('Invoice Number', hint: 'e.g. INV-0042 or BILL/24/01').copyWith(
+                  errorText: validationError,
+                ),
+                onChanged: (val) async {
+                  if (val.trim().isEmpty) {
+                    setDialogState(() => validationError = 'Cannot be empty');
+                    return;
+                  }
+                  final available = await Repository.instance.isInvoiceNumberAvailable(
+                    businessId,
+                    val.trim(),
+                    excludeInvoiceId: widget.existingInvoiceId,
+                  );
+                  setDialogState(() {
+                    validationError = available ? null : 'Invoice number already exists!';
+                  });
+                },
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final text = controller.text.trim();
+                if (text.isEmpty || validationError != null) return;
+                Navigator.pop(ctx, text);
+              },
+              child: const Text('Apply'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (updated != null && updated.isNotEmpty && mounted) {
+      setState(() => invoiceNumber = updated);
+      _saveDraft();
+    }
+  }
+
   static String _draftKey(int bizId) => 'draft_invoice_$bizId';
 
   Future<void> _saveDraft() async {
+    if (widget.existingInvoiceId != null) return;
     final businessId = context.read<Session>().businessId;
     if (businessId == null) return;
     final prefs = await SharedPreferences.getInstance();
-    if (lines.isEmpty && customerId == null) {
+    if (lines.isEmpty && charges.isEmpty && customerId == null) {
       await prefs.remove(_draftKey(businessId));
       return;
     }
     final data = {
+      'charges': charges.map((c) => c.toMap()).toList(),
       'customerId': customerId,
       'customerName': customerName,
       'customerState': customerState,
+      'billingAddress': billingAddressController.text,
+      'customerPhone': customerPhoneController.text,
+      'customerGstin': customerGstinController.text,
       'dueDate': dueDate,
       'invoiceDiscountType': invoiceDiscountType,
       'invoiceDiscountValue': invoiceDiscountValue,
+      'invoiceNumber': invoiceNumber,
+      'invoiceDate': invoiceDate,
+      'shipToDifferent': shipToDifferent,
+      'shipToName': shipToNameController.text,
+      'shipToAddress': shipToAddressController.text,
+      'shipToState': shipToState,
+      'shipToPincode': shipToPincodeController.text,
+      'placeOfSupply': placeOfSupply,
+      'manualPosOverride': manualPosOverride,
+      'vehicleNumber': vehicleNoController.text,
+      'ewayBillNumber': ewayBillNoController.text,
+      'lrRrNumber': lrRrNoController.text,
+      'poNumber': poNumberController.text,
+      'poDate': poDate,
+      'reverseCharge': reverseCharge,
       'lines': lines.map((l) => {
         'productId': l.product.id,
         'productName': l.product.name,
@@ -132,6 +401,7 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
         'discountPercent': l.discountPercent,
         'gstRate': l.gstRate,
         'taxIncluded': l.taxIncluded,
+        'unit': l.unit ?? l.product.unit,
         'batch': l.batch,
         'serial': l.serial,
       }).toList(),
@@ -140,7 +410,7 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
   }
 
   Future<void> _checkDraft(int bizId) async {
-    if (widget.customerId != null || lines.isNotEmpty) return;
+    if (widget.existingInvoiceId != null || widget.customerId != null || lines.isNotEmpty || charges.isNotEmpty) return;
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_draftKey(bizId));
     if (raw == null || raw.isEmpty) return;
@@ -240,19 +510,62 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
             discountPercent: (item['discountPercent'] as num?)?.toDouble() ?? 0.0,
             gstRate: (item['gstRate'] as num?)?.toInt() ?? 0,
             taxIncluded: item['taxIncluded'] == true,
+            unit: item['unit'] as String?,
             batch: item['batch'] as String?,
             serial: item['serial'] as String?,
           ));
         }
 
+        String? resolvedDraftNum;
+        if (decoded['invoiceNumber'] != null) {
+          final draftNum = decoded['invoiceNumber'] as String;
+          final isAvail = await Repository.instance.isInvoiceNumberAvailable(bizId, draftNum);
+          if (isAvail) {
+            resolvedDraftNum = draftNum;
+          } else {
+            resolvedDraftNum = await Repository.instance.peekNextInvoiceNumber(bizId, business?.invoicePrefix ?? 'INV');
+          }
+        }
+
+        final draftCharges = (decoded['charges'] as List?) ?? [];
+        final restoredCharges = <InvoiceCharge>[];
+        for (final c in draftCharges) {
+          if (c is Map) {
+            restoredCharges.add(InvoiceCharge.fromMap(Map<String, dynamic>.from(c)));
+          }
+        }
+
         setState(() {
           lines = restored;
+          charges = restoredCharges;
           customerId = decoded['customerId'] as int?;
           customerName = decoded['customerName'] as String?;
           customerState = decoded['customerState'] as String?;
+          billingAddressController.text = (decoded['billingAddress'] as String?) ?? '';
+          customerPhoneController.text = (decoded['customerPhone'] as String?) ?? '';
+          customerGstinController.text = (decoded['customerGstin'] as String?) ?? '';
           dueDate = decoded['dueDate'] as String?;
           invoiceDiscountType = (decoded['invoiceDiscountType'] as String?) ?? 'percent';
           invoiceDiscountValue = (decoded['invoiceDiscountValue'] as num?)?.toDouble() ?? 0.0;
+          if (resolvedDraftNum != null) {
+            invoiceNumber = resolvedDraftNum;
+          }
+          if (decoded['invoiceDate'] != null) {
+            invoiceDate = decoded['invoiceDate'] as String;
+          }
+          shipToDifferent = decoded['shipToDifferent'] == true;
+          shipToNameController.text = (decoded['shipToName'] as String?) ?? '';
+          shipToAddressController.text = (decoded['shipToAddress'] as String?) ?? '';
+          shipToState = decoded['shipToState'] as String?;
+          shipToPincodeController.text = (decoded['shipToPincode'] as String?) ?? '';
+          placeOfSupply = decoded['placeOfSupply'] as String?;
+          manualPosOverride = decoded['manualPosOverride'] == true;
+          vehicleNoController.text = (decoded['vehicleNumber'] as String?) ?? '';
+          ewayBillNoController.text = (decoded['ewayBillNumber'] as String?) ?? '';
+          lrRrNoController.text = (decoded['lrRrNumber'] as String?) ?? '';
+          poNumberController.text = (decoded['poNumber'] as String?) ?? '';
+          poDate = decoded['poDate'] as String?;
+          reverseCharge = decoded['reverseCharge'] == true;
         });
       }
     } catch (_) {
@@ -264,7 +577,22 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
     final businessId = context.read<Session>().businessId;
     if (businessId == null) return;
     final prods = await Repository.instance.products(businessId);
-    if (mounted) setState(() => products = prods);
+    if (mounted) {
+      setState(() {
+        products = prods;
+        for (final line in lines) {
+          if (line.product.id != null) {
+            final match = prods.cast<Product?>().firstWhere(
+              (p) => p?.id == line.product.id,
+              orElse: () => null,
+            );
+            if (match != null) {
+              line.product = match;
+            }
+          }
+        }
+      });
+    }
   }
 
   @override
@@ -283,6 +611,26 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
       customerId = c.id;
       customerName = c.name;
       customerState = _clean(c.state);
+      billingAddressController.text = c.billingAddress ?? c.address ?? '';
+      customerPhoneController.text = c.phone ?? '';
+      customerGstinController.text = c.gstin ?? '';
+
+      final effShipping = (c.shippingAddress != null && c.shippingAddress!.trim().isNotEmpty)
+          ? c.shippingAddress!.trim()
+          : (c.billingAddress != null && c.billingAddress!.trim().isNotEmpty)
+              ? c.billingAddress!.trim()
+              : (c.address ?? '');
+      shipToNameController.text = c.name;
+      shipToAddressController.text = effShipping;
+      shipToState = _clean(c.state);
+      shipToPincodeController.text = c.pin ?? '';
+      shipToDifferent = (c.shippingAddress != null &&
+          c.shippingAddress!.trim().isNotEmpty &&
+          c.shippingAddress != c.billingAddress);
+
+      if (!manualPosOverride) {
+        placeOfSupply = shipToDifferent ? (shipToState ?? customerState) : customerState;
+      }
       if (c.paymentTermsDays > 0) {
         dueDate = isoDate(DateTime.now().add(Duration(days: c.paymentTermsDays)));
       } else {
@@ -292,62 +640,279 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
     _saveDraft();
   }
 
+  void _onToggleShipTo(bool val) {
+    setState(() {
+      shipToDifferent = val;
+      if (!manualPosOverride) {
+        placeOfSupply = shipToDifferent ? (shipToState ?? customerState) : customerState;
+      }
+    });
+    _saveDraft();
+  }
+
+  void _onShipToStateChanged(String? newState) {
+    setState(() {
+      shipToState = newState;
+      if (shipToDifferent && !manualPosOverride && newState != null) {
+        placeOfSupply = newState;
+      }
+    });
+    _saveDraft();
+  }
+
+  void _copyFromBillTo() {
+    Customer? c;
+    if (customerId != null && customers != null) {
+      for (final cust in customers!) {
+        if (cust.id == customerId) {
+          c = cust;
+          break;
+        }
+      }
+    }
+    setState(() {
+      shipToNameController.text = customerName ?? '';
+      shipToAddressController.text = billingAddressController.text.isNotEmpty
+          ? billingAddressController.text
+          : (c?.billingAddress ?? '');
+      shipToState = c?.state ?? customerState;
+      shipToPincodeController.text = c?.pin ?? '';
+      if (!manualPosOverride && shipToState != null) {
+        placeOfSupply = shipToState;
+      }
+    });
+    showAppMessage(context, 'Copied billing details to Ship To');
+    _saveDraft();
+  }
+
   void _pickCustomer() {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      builder: (context) {
-        final all = customers ?? const <Customer>[];
-        final businessId = context.read<Session>().businessId!;
-        return Padding(
-          padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
-          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-            const Text('Select customer', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
-            const SizedBox(height: 10),
-            ListTile(
-              leading: const Icon(Icons.person_outline_rounded),
-              title: const Text('Walk-in customer', style: TextStyle(fontWeight: FontWeight.w600)),
-              onTap: () {
-                setState(() {
-                  customerId = null;
-                  customerName = null;
-                  customerState = null;
-                });
-                Navigator.pop(context);
-              },
-            ),
-            const Divider(height: 1),
-            ...all.map((c) => ListTile(
-                  leading: InitialsAvatar(c.name, size: 36),
-                  title: Text(c.name, style: const TextStyle(fontWeight: FontWeight.w600)),
-                  subtitle: Text(c.phone ?? ''),
-                  onTap: () {
-                    _selectCustomer(c);
-                    Navigator.pop(context);
-                  },
-                )),
-            TextButton.icon(
-              onPressed: () async {
-                Navigator.pop(context);
-                await showModalBottomSheet<void>(
-                  context: context,
-                  isScrollControlled: true,
-                  builder: (context) => CustomerFormSheet(
-                    businessId: businessId,
-                    onSaved: _load,
-                  ),
-                );
-              },
-              icon: const Icon(Icons.add_rounded),
-              label: const Text('Add new party'),
-            ),
-          ]),
+      backgroundColor: Colors.transparent,
+      builder: (modalContext) {
+        String searchQuery = '';
+        return StatefulBuilder(
+          builder: (context, setModalState) {
+            final all = customers ?? const <Customer>[];
+            final businessId = context.read<Session>().businessId!;
+            final q = searchQuery.trim().toLowerCase();
+
+            final filtered = q.isEmpty
+                ? all
+                : all.where((c) {
+                    final name = c.name.toLowerCase();
+                    final phone = (c.phone ?? '').toLowerCase();
+                    final gstin = (c.gstin ?? '').toLowerCase();
+                    return name.contains(q) || phone.contains(q) || gstin.contains(q);
+                  }).toList();
+
+            return Container(
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.of(context).size.height * 0.85,
+              ),
+              decoration: const BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+              ),
+              padding: EdgeInsets.only(
+                bottom: MediaQuery.of(context).viewInsets.bottom,
+              ),
+              child: SafeArea(
+                top: false,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Center(
+                      child: Container(
+                        margin: const EdgeInsets.only(top: 10, bottom: 8),
+                        width: 36,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: Colors.grey.shade300,
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 4, 12, 12),
+                      child: Row(
+                        children: [
+                          const Expanded(
+                            child: Text(
+                              'Select Customer',
+                              style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.close_rounded),
+                            onPressed: () => Navigator.pop(context),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: SizedBox(
+                        width: double.infinity,
+                        child: FilledButton.icon(
+                          onPressed: () async {
+                            Navigator.pop(context);
+                            await showModalBottomSheet<void>(
+                              context: this.context,
+                              isScrollControlled: true,
+                              builder: (ctx) => CustomerFormSheet(
+                                businessId: businessId,
+                                onSaved: _load,
+                                onSavedCustomer: (newCust) {
+                                  _selectCustomer(newCust);
+                                },
+                              ),
+                            );
+                          },
+                          icon: const Icon(Icons.person_add_rounded, size: 18),
+                          label: const Text('Add New Customer', style: TextStyle(fontWeight: FontWeight.w700)),
+                          style: FilledButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(vertical: 12),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: TextField(
+                        autofocus: false,
+                        decoration: InputDecoration(
+                          hintText: 'Search customer by name or phone...',
+                          prefixIcon: const Icon(Icons.search_rounded, size: 20),
+                          suffixIcon: searchQuery.isNotEmpty
+                              ? IconButton(
+                                  icon: const Icon(Icons.clear_rounded, size: 18),
+                                  onPressed: () {
+                                    setModalState(() => searchQuery = '');
+                                  },
+                                )
+                              : null,
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(10),
+                            borderSide: BorderSide(color: Colors.grey.shade300),
+                          ),
+                        ),
+                        onChanged: (val) {
+                          setModalState(() => searchQuery = val);
+                        },
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    const Divider(height: 1),
+                    Flexible(
+                      child: ListView(
+                        shrinkWrap: true,
+                        children: [
+                          if (searchQuery.isEmpty)
+                            ListTile(
+                              leading: Container(
+                                width: 38,
+                                height: 38,
+                                decoration: BoxDecoration(
+                                  color: StitchColors.primary.withValues(alpha: 0.1),
+                                  shape: BoxShape.circle,
+                                ),
+                                child: const Icon(Icons.person_outline_rounded, color: StitchColors.primary, size: 20),
+                              ),
+                              title: const Text('Walk-in customer', style: TextStyle(fontWeight: FontWeight.w600)),
+                              subtitle: const Text('Cash sale / unregistered customer', style: TextStyle(fontSize: 12)),
+                              onTap: () {
+                                setState(() {
+                                  customerId = null;
+                                  customerName = null;
+                                  customerState = null;
+                                });
+                                Navigator.pop(context);
+                              },
+                            ),
+                          if (filtered.isEmpty)
+                            Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 16),
+                              child: Column(
+                                children: [
+                                  Icon(Icons.search_off_rounded, size: 40, color: Colors.grey.shade400),
+                                  const SizedBox(height: 8),
+                                  Text(
+                                    'No customer found matching "$searchQuery"',
+                                    style: const TextStyle(fontSize: 13, color: StitchColors.textSecondary),
+                                    textAlign: TextAlign.center,
+                                  ),
+                                  const SizedBox(height: 12),
+                                  TextButton.icon(
+                                    onPressed: () async {
+                                      Navigator.pop(context);
+                                      await showModalBottomSheet<void>(
+                                        context: this.context,
+                                        isScrollControlled: true,
+                                        builder: (ctx) => CustomerFormSheet(
+                                          businessId: businessId,
+                                          onSaved: _load,
+                                          onSavedCustomer: (newCust) {
+                                            _selectCustomer(newCust);
+                                          },
+                                        ),
+                                      );
+                                    },
+                                    icon: const Icon(Icons.person_add_rounded, size: 18),
+                                    label: Text('Create "$searchQuery" as new customer'),
+                                  ),
+                                ],
+                              ),
+                            )
+                          else
+                            ...filtered.map((c) => ListTile(
+                                  leading: InitialsAvatar(c.name, size: 38),
+                                  title: Text(c.name, style: const TextStyle(fontWeight: FontWeight.w600)),
+                                  subtitle: Text(
+                                    [c.phone, if (c.gstin != null && c.gstin!.isNotEmpty) 'GST: ${c.gstin}']
+                                        .whereType<String>()
+                                        .where((s) => s.isNotEmpty)
+                                        .join(' • '),
+                                    style: const TextStyle(fontSize: 12),
+                                  ),
+                                  onTap: () {
+                                    _selectCustomer(c);
+                                    Navigator.pop(context);
+                                  },
+                                )),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
         );
       },
     );
   }
 
   Future<void> _scanBarcode() async {
+    if (!SubscriptionService.instance.canAccessBarcode) {
+      UpgradePaywallSheet.show(
+        context,
+        featureName: 'Barcode Scanning & Management',
+        description: 'Camera barcode scanning and POS barcode guns are available on the Silver plan and above.',
+        requiredTier: SubscriptionTier.silver,
+        bulletPoints: const [
+          'Scan barcodes with camera & hardware scanner',
+          'Fast retail POS billing',
+          'Stock tracking with Barcode/SKU',
+          'Batch & expiry date management',
+        ],
+      );
+      return;
+    }
     final product = await Navigator.push<Product>(
       context,
       MaterialPageRoute(builder: (_) => const BarcodeScannerScreen()),
@@ -376,7 +941,149 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
     _saveDraft();
   }
 
-  void _addItem() {
+  Future<void> _handleDirectBarcodeScan(String rawCode) async {
+    final clean = rawCode.trim();
+    if (clean.isEmpty) return;
+
+    final session = context.read<Session>();
+    final bizId = session.businessId;
+    if (bizId == null) return;
+
+    await _refreshProducts();
+    if (!mounted) return;
+
+    final allProds = products ?? await Repository.instance.products(bizId);
+    Product? found;
+    final lower = clean.toLowerCase();
+    for (final p in allProds) {
+      if ((p.barcode?.trim().toLowerCase() == lower) ||
+          (p.sku?.trim().toLowerCase() == lower) ||
+          (p.itemCode?.trim().toLowerCase() == lower)) {
+        found = p;
+        break;
+      }
+    }
+
+    if (!mounted) return;
+
+    if (found != null) {
+      final matched = found;
+      setState(() {
+        final existingIndex = lines.indexWhere((l) => l.product.id != null && l.product.id == matched.id);
+        if (existingIndex >= 0) {
+          lines[existingIndex].qty += 1;
+          showAppMessage(context, 'Scanned ${matched.name} (Qty: ${_trimNum(lines[existingIndex].qty)})');
+        } else {
+          lines.add(_LineEdit(
+            product: matched,
+            qty: 1,
+            price: matched.salePrice,
+            discountPercent: 0,
+            gstRate: matched.gstRate,
+            taxIncluded: matched.taxIncluded,
+          ));
+          showAppMessage(context, 'Scanned and added ${matched.name}');
+        }
+      });
+      _saveDraft();
+    } else {
+      _showBarcodeNotFoundSheet(clean);
+    }
+  }
+
+  Future<void> _showBarcodeNotFoundSheet(String code) async {
+    final session = context.read<Session>();
+    final bizId = session.businessId;
+    if (bizId == null) return;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: StitchColors.warning.withValues(alpha: 0.15),
+                      shape: BoxShape.circle,
+                    ),
+                    child: const Icon(Icons.qr_code_scanner_rounded,
+                        color: StitchColors.warning, size: 24),
+                  ),
+                  const SizedBox(width: 12),
+                  const Expanded(
+                    child: Text(
+                      'Unrecognized Barcode',
+                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Text(
+                'No product in your catalog matches code "$code".',
+                style: const TextStyle(fontSize: 13.5, color: StitchColors.textSecondary),
+              ),
+              const SizedBox(height: 20),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: () => Navigator.pop(ctx),
+                      child: const Text('Dismiss'),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: FilledButton.icon(
+                      icon: const Icon(Icons.add_rounded, size: 18),
+                      label: const Text('Add Product'),
+                      onPressed: () async {
+                        Navigator.pop(ctx);
+                        await showModalBottomSheet<void>(
+                          context: context,
+                          isScrollControlled: true,
+                          builder: (context) => ProductFormSheet(
+                            businessId: bizId,
+                            initialBarcode: code,
+                            onSaved: _refreshProducts,
+                            onSavedProduct: (p) {
+                              setState(() {
+                                lines.add(_LineEdit(
+                                  product: p,
+                                  qty: 1,
+                                  price: p.salePrice,
+                                  discountPercent: 0,
+                                  gstRate: p.gstRate,
+                                  taxIncluded: p.taxIncluded,
+                                ));
+                              });
+                              _saveDraft();
+                              showAppMessage(this.context, 'Added ${p.name} to bill');
+                            },
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _addItem() async {
+    await _refreshProducts();
+    if (!mounted) return;
     final initialMap = <int, double>{};
     for (final l in lines) {
       if (l.product.id != null) {
@@ -464,6 +1171,7 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
           }
         });
         _saveDraft();
+        showAppMessage(context, 'Updated ${updated.product.name}');
       }),
     );
   }
@@ -473,16 +1181,162 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
     _saveDraft();
   }
 
+  void _removeCharge(InvoiceCharge charge) {
+    setState(() => charges.remove(charge));
+    _saveDraft();
+  }
+
+  Future<void> _addCharge([InvoiceCharge? existingCharge, int? editIndex]) async {
+    final q = quote;
+    final currentInvoiceBase = q != null && q.taxable.paise > 0
+        ? (q.taxable.paise / 100.0)
+        : (lines.isNotEmpty ? lines.fold<double>(0.0, (s, l) => s + (l.qty * l.price / 100.0)) : 0.0);
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => _ChargeEditorSheet(
+        existingCharge: existingCharge,
+        editIndex: editIndex,
+        currentInvoiceBase: currentInvoiceBase,
+        onDelete: (existingCharge != null && editIndex != null)
+            ? () {
+                setState(() => charges.removeAt(editIndex));
+                _saveDraft();
+                showAppMessage(context, 'Removed ${existingCharge.name}');
+              }
+            : null,
+        onSave: (charge) {
+          setState(() {
+            if (existingCharge != null && editIndex != null) {
+              charges[editIndex] = charge;
+            } else {
+              charges.add(charge);
+            }
+          });
+          _saveDraft();
+          showAppMessage(
+            context,
+            existingCharge != null
+                ? 'Updated ${charge.name} (${formatPaise(charge.amount)})'
+                : 'Added ${charge.name} (${formatPaise(charge.amount)})',
+          );
+        },
+      ),
+    );
+  }
+
+  Future<void> _verifyEwayBill() async {
+    final clean = ewayBillNoController.text.trim().replaceAll(' ', '');
+    if (clean.isEmpty) {
+      return;
+    }
+    if (clean.length != 12 || !RegExp(r'^\d{12}$').hasMatch(clean)) {
+      showAppMessage(context, 'E-Way Bill Number must be exactly 12 numeric digits', error: true);
+      return;
+    }
+    final stateCode = clean.substring(0, 2);
+    if (!GstService.stateCodes.containsKey(stateCode)) {
+      showAppMessage(context, 'E-Way Bill starts with invalid state code ($stateCode)', error: true);
+      return;
+    }
+
+    setState(() => verifyingEway = true);
+    try {
+      final res = await ComplianceService.instance.verifyEWayBill(ewbNo: clean);
+      if (!mounted) return;
+      setState(() {
+        verifyingEway = false;
+        ewayVerification = res;
+      });
+      if (res.valid && res.isGenuine) {
+        // Auto-populate vehicle number if returned from E-Way Bill details
+        if (res.vehicleNo != null && res.vehicleNo!.isNotEmpty) {
+          vehicleNoController.text = res.vehicleNo!;
+        }
+        // Auto-populate LR / Transport Document Number if available and field is empty
+        if (lrRrNoController.text.trim().isEmpty && res.docNo != null && res.docNo!.isNotEmpty) {
+          lrRrNoController.text = res.docNo!;
+        }
+        // Auto-populate Place of Supply if not already manually chosen
+        if (placeOfSupply == null && res.toGstin != null && res.toGstin!.length >= 2) {
+          final toStateCode = res.toGstin!.substring(0, 2);
+          if (GstService.stateCodes.containsKey(toStateCode)) {
+            setState(() {
+              placeOfSupply = GstService.stateCodes[toStateCode];
+            });
+          }
+        }
+        showAppMessage(context, 'E-Way Bill verified genuine via Sandbox.co.in (${res.status})');
+      } else {
+        showAppMessage(context, res.error ?? 'Unverified E-Way Bill: Not found on Government Gateway', error: true);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => verifyingEway = false);
+      showAppMessage(context, 'Verification error: $e', error: true);
+    }
+  }
+
+  Widget _buildComplianceQuickActions() {
+    return Container(
+      margin: const EdgeInsets.only(top: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF0FDF4),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0xFFBBF7D0)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Icon(Icons.info_outline_rounded, size: 16, color: Color(0xFF16A34A)),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Govt E-Invoice (IRN) and E-Way Bill generation with printable Form EWB-01 will be available on the invoice screen immediately after saving this sale.',
+              style: TextStyle(fontSize: 11.5, color: Colors.green.shade900, height: 1.3, fontWeight: FontWeight.w500),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _checkout() async {
     final q = quote;
     final biz = business;
     if (q == null || biz == null) return;
-    String invoiceDate = todayIso();
+
+    final ewb = ewayBillNoController.text.trim();
+    if (ewb.isNotEmpty) {
+      if (ewb.length != 12 || !RegExp(r'^\d{12}$').hasMatch(ewb)) {
+        showAppMessage(context, 'E-Way Bill No. must be exactly 12 digits', error: true);
+        return;
+      }
+      final stateCode = ewb.substring(0, 2);
+      if (!GstService.stateCodes.containsKey(stateCode)) {
+        showAppMessage(context, 'E-Way Bill No. starts with invalid state code ($stateCode)', error: true);
+        return;
+      }
+    }
+
+    String invoiceDate = this.invoiceDate;
     String? checkoutDueDate = dueDate;
     String gstType = q.intraState ? 'intra' : 'inter';
-    String? mode = 'Cash';
-    final paidController = TextEditingController();
-    final notesController = TextEditingController();
+    String? mode = initialPaymentMode ?? 'Cash';
+    final initialPaid = initialAmountPaid;
+    final paidController = TextEditingController(
+      text: initialPaid != null && initialPaid > 0
+          ? (initialPaid / 100.0 == (initialPaid / 100.0).roundToDouble()
+              ? (initialPaid ~/ 100).toString()
+              : (initialPaid / 100.0).toStringAsFixed(2))
+          : '',
+    );
+    final notesController = TextEditingController(text: existingNotes ?? (biz.termsSales ?? ''));
+    final isEditing = widget.existingInvoiceId != null;
+
     final commit = await showModalBottomSheet<bool>(
       context: context,
       isScrollControlled: true,
@@ -493,13 +1347,42 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
             child: SingleChildScrollView(
               padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
               child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text('Save invoice — ${q.total}',
-                    style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(isEditing ? 'Update invoice — ${q.total}' : 'Save invoice — ${q.total}',
+                        style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+                    InkWell(
+                      onTap: () async {
+                        Navigator.pop(context);
+                        await _editInvoiceNumber();
+                        _checkout();
+                      },
+                      borderRadius: BorderRadius.circular(6),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: StitchColors.primaryContainer,
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(invoiceNumber ?? 'INV-0001',
+                                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: StitchColors.primary)),
+                            const SizedBox(width: 4),
+                            const Icon(Icons.edit_rounded, size: 12, color: StitchColors.primary),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
                 const SizedBox(height: 14),
                 AppAmountField(
                   controller: paidController,
                   label: 'Amount paid now',
-                  suffix: '0 for credit',
+                  suffix: '0 for credit / unpaid',
                   suffixIcon: TextButton(
                     onPressed: () {
                       final totalRupees = q.total.paise / 100.0;
@@ -511,7 +1394,7 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
                     child: const Text('Full', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 12)),
                   ),
                 ),
-                if (biz.taxRegistered) ...[
+                if (biz.taxRegistered || q.taxTotal.paise > 0) ...[
                   const SizedBox(height: 12),
                   SegmentedButton<String>(
                     showSelectedIcon: false,
@@ -582,7 +1465,7 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
                 SizedBox(
                   width: double.infinity,
                   child: AsyncButton(
-                    label: 'Save & finalize',
+                    label: isEditing ? 'Save Changes' : 'Save & finalize',
                     onPressed: () => Navigator.pop(context, true),
                   ),
                 ),
@@ -715,7 +1598,51 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
     final businessId = session.businessId!;
     setState(() => saving = true);
     try {
-      final number = await Repository.instance.nextInvoiceNumber(businessId, biz.invoicePrefix);
+      final ewb = ewayBillNoController.text.trim();
+      if (ewb.isNotEmpty && !GstService.isValidEwayBillNumber(ewb)) {
+        setState(() => saving = false);
+        if (mounted) {
+          showAppMessage(context, 'Please enter a valid 12-digit E-Way Bill Number', error: true);
+        }
+        return;
+      }
+
+      var number = (invoiceNumber != null && invoiceNumber!.trim().isNotEmpty)
+          ? invoiceNumber!.trim()
+          : (widget.existingInvoiceId != null
+              ? 'INV-0001'
+              : await Repository.instance.nextInvoiceNumber(businessId, biz.invoicePrefix));
+
+      if (widget.existingInvoiceId == null) {
+        final currentCount = await Repository.instance.getInvoicesCount(businessId);
+        if (!SubscriptionService.instance.canCreateSalesInvoice(currentCount)) {
+          setState(() => saving = false);
+          if (mounted) {
+            UpgradePaywallSheet.show(
+              context,
+              featureName: 'Free Plan Invoice Limit Reached',
+              description:
+                  'You have created $currentCount sales invoices. The Free tier includes 10 sales invoices per year.\n\nUpgrade to Starter or Silver for unlimited billing.',
+              requiredTier: SubscriptionTier.starter,
+              bulletPoints: const [
+                'Unlimited Sales & Purchase Invoices',
+                'Sales & Purchase Returns + Quotes',
+                '500 Customers & 1,000 Items Catalog',
+              ],
+            );
+          }
+          return;
+        }
+
+        final isAvail = await Repository.instance.isInvoiceNumberAvailable(businessId, number);
+        if (!isAvail) {
+          final freshNumber = await Repository.instance.peekNextInvoiceNumber(businessId, biz.invoicePrefix);
+          number = freshNumber;
+          if (mounted) {
+            setState(() => invoiceNumber = freshNumber);
+          }
+        }
+      }
       final invoiceLines = <InvoiceLine>[];
       for (var i = 0; i < lines.length; i++) {
         final l = lines[i];
@@ -731,32 +1658,117 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
           discountPercent: l.discountPercent,
           taxable: calc.taxable.paise,
           tax: calc.tax.paise,
+          unit: l.unit ?? l.product.unit,
           batchNumber: l.batch,
           serialNumber: l.serial,
         ));
       }
       final amountPaid = _toPaise(paidController.text);
-      await Repository.instance.finalizeSale(
-        businessId: businessId,
-        number: number,
-        customerId: customerId,
-        customerName: customerName ?? 'Walk-in',
-        date: date,
-        dueDate: dueDate,
-        gstType: gstType,
-        quote: q,
-        lines: invoiceLines,
-        paymentMode: amountPaid > 0 ? (mode ?? 'Cash') : null,
-        notes: notesController.text.trim().isEmpty ? null : notesController.text.trim(),
-        amountPaid: amountPaid,
-      );
+      final effectivePos = placeOfSupply ?? (shipToDifferent ? shipToState : customerState);
 
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.remove(_draftKey(businessId));
+      final billAddr = billingAddressController.text.trim().isNotEmpty
+          ? billingAddressController.text.trim()
+          : null;
+      final custPhone = customerPhoneController.text.trim().isNotEmpty
+          ? customerPhoneController.text.trim()
+          : null;
+      final custGstin = customerGstinController.text.trim().isNotEmpty
+          ? customerGstinController.text.trim()
+          : null;
 
-      if (mounted) {
-        showAppMessage(context, '$number saved');
-        Navigator.of(context).pop();
+      final sName = shipToNameController.text.trim().isNotEmpty
+          ? shipToNameController.text.trim()
+          : (customerName ?? 'Walk-in');
+      final sAddr = shipToAddressController.text.trim().isNotEmpty
+          ? shipToAddressController.text.trim()
+          : billAddr;
+      final sState = shipToState ?? customerState;
+      final sPin = shipToPincodeController.text.trim().isNotEmpty
+          ? shipToPincodeController.text.trim()
+          : null;
+
+      if (widget.existingInvoiceId != null) {
+        await Repository.instance.updateSale(
+          businessId: businessId,
+          invoiceId: widget.existingInvoiceId!,
+          number: number,
+          customerId: customerId,
+          customerName: customerName ?? 'Walk-in',
+          billingAddress: billAddr,
+          customerPhone: custPhone,
+          customerGstin: custGstin,
+          date: date,
+          dueDate: dueDate,
+          gstType: gstType,
+          quote: q,
+          lines: invoiceLines,
+          charges: charges,
+          paymentMode: amountPaid > 0 ? (mode ?? 'Cash') : null,
+          notes: notesController.text.trim().isEmpty ? null : notesController.text.trim(),
+          amountPaid: amountPaid,
+          shipToName: sName,
+          shipToAddress: sAddr,
+          shipToState: sState,
+          shipToPincode: sPin,
+          placeOfSupply: effectivePos,
+          poNumber: poNumberController.text.trim().isEmpty ? null : poNumberController.text.trim(),
+          poDate: poDate,
+          vehicleNumber: vehicleNoController.text.trim().isEmpty ? null : vehicleNoController.text.trim(),
+          ewayBillNumber: ewayBillNoController.text.trim().isEmpty ? null : ewayBillNoController.text.trim(),
+          lrRrNumber: lrRrNoController.text.trim().isEmpty ? null : lrRrNoController.text.trim(),
+          reverseCharge: reverseCharge,
+        );
+
+        if (mounted) {
+          showAppMessage(context, 'Invoice $number updated');
+          Navigator.of(context).pushReplacement(
+            MaterialPageRoute(
+              builder: (_) => InvoiceDetailScreen(invoiceId: widget.existingInvoiceId!, autoPreview: true),
+            ),
+          );
+        }
+      } else {
+        final invId = await Repository.instance.finalizeSale(
+          businessId: businessId,
+          number: number,
+          customerId: customerId,
+          customerName: customerName ?? 'Walk-in',
+          billingAddress: billAddr,
+          customerPhone: custPhone,
+          customerGstin: custGstin,
+          date: date,
+          dueDate: dueDate,
+          gstType: gstType,
+          quote: q,
+          lines: invoiceLines,
+          charges: charges,
+          paymentMode: amountPaid > 0 ? (mode ?? 'Cash') : null,
+          notes: notesController.text.trim().isEmpty ? null : notesController.text.trim(),
+          amountPaid: amountPaid,
+          shipToName: sName,
+          shipToAddress: sAddr,
+          shipToState: sState,
+          shipToPincode: sPin,
+          placeOfSupply: effectivePos,
+          poNumber: poNumberController.text.trim().isEmpty ? null : poNumberController.text.trim(),
+          poDate: poDate,
+          vehicleNumber: vehicleNoController.text.trim().isEmpty ? null : vehicleNoController.text.trim(),
+          ewayBillNumber: ewayBillNoController.text.trim().isEmpty ? null : ewayBillNoController.text.trim(),
+          lrRrNumber: lrRrNoController.text.trim().isEmpty ? null : lrRrNoController.text.trim(),
+          reverseCharge: reverseCharge,
+        );
+
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.remove(_draftKey(businessId));
+
+        if (mounted) {
+          showAppMessage(context, '$number saved');
+          Navigator.of(context).pushReplacement(
+            MaterialPageRoute(
+              builder: (_) => InvoiceDetailScreen(invoiceId: invId, autoPreview: true),
+            ),
+          );
+        }
       }
     } catch (e) {
       if (mounted) showAppMessage(context, 'Could not save invoice: $e', error: true);
@@ -781,64 +1793,750 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
   static String _trimNum(double v) =>
       v == v.roundToDouble() ? v.round().toString() : v.toString();
 
+  Widget _buildShipToCard() {
+    return AppCard(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(6),
+                decoration: BoxDecoration(
+                  color: StitchColors.primary.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: const Icon(Icons.local_shipping_outlined, size: 18, color: StitchColors.primary),
+              ),
+              const SizedBox(width: 10),
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Ship to different address', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700)),
+                    Text('Deliver goods to separate address/consignee', style: TextStyle(fontSize: 11, color: StitchColors.textSecondary)),
+                  ],
+                ),
+              ),
+              Switch.adaptive(
+                value: shipToDifferent,
+                onChanged: _onToggleShipTo,
+              ),
+            ],
+          ),
+          if (!shipToDifferent) ...[
+            const SizedBox(height: 6),
+            Text(
+              billingAddressController.text.isNotEmpty
+                  ? 'Delivering to: ${billingAddressController.text}'
+                  : 'Delivering to billing address (Same as Bill To)',
+              style: const TextStyle(fontSize: 11.5, color: StitchColors.textSecondary),
+            ),
+          ],
+          if (shipToDifferent) ...[
+            const Divider(height: 18),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Text('Shipping Details', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: StitchColors.textSecondary)),
+                TextButton.icon(
+                  onPressed: _copyFromBillTo,
+                  icon: const Icon(Icons.copy_rounded, size: 14),
+                  label: const Text('Copy from Bill To', style: TextStyle(fontSize: 11.5)),
+                  style: TextButton.styleFrom(visualDensity: VisualDensity.compact, padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4)),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            TextField(
+              controller: shipToNameController,
+              decoration: inputDecoration('Ship-to Recipient / Firm Name'),
+              onChanged: (_) => _saveDraft(),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: shipToAddressController,
+              maxLines: 2,
+              decoration: inputDecoration('Shipping Address'),
+              onChanged: (_) => _saveDraft(),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  flex: 3,
+                  child: DropdownButtonFormField<String>(
+                    key: ValueKey('ship-to-state-$shipToState'),
+                    initialValue: IndianStates.getName(shipToState),
+                    decoration: inputDecoration('State'),
+                    isDense: true,
+                    items: IndianStates.list
+                        .map((s) => DropdownMenuItem(
+                            value: s.name,
+                            child: Text('${s.name} (${s.code})', overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13))))
+                        .toList(),
+                    onChanged: _onShipToStateChanged,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  flex: 2,
+                  child: TextField(
+                    controller: shipToPincodeController,
+                    keyboardType: TextInputType.number,
+                    decoration: inputDecoration('PIN Code'),
+                    onChanged: (_) => _saveDraft(),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTransportAndStatutoryCard() {
+    final effectivePos = placeOfSupply ?? (shipToDifferent ? (shipToState ?? customerState) : customerState);
+    final hasDetails = vehicleNoController.text.isNotEmpty ||
+        ewayBillNoController.text.isNotEmpty ||
+        lrRrNoController.text.isNotEmpty ||
+        poNumberController.text.isNotEmpty ||
+        manualPosOverride;
+
+    return AppCard(
+      padding: EdgeInsets.zero,
+      child: Theme(
+        data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+        child: ExpansionTile(
+          tilePadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+          leading: Container(
+            padding: const EdgeInsets.all(6),
+            decoration: BoxDecoration(
+              color: StitchColors.primary.withValues(alpha: 0.1),
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: const Icon(Icons.receipt_long_outlined, size: 18, color: StitchColors.primary),
+          ),
+          title: const Text('Transport & PO Details', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700)),
+          subtitle: Text(
+            hasDetails
+                ? 'POS: ${effectivePos ?? "Default"}${vehicleNoController.text.isNotEmpty ? " • Veh: ${vehicleNoController.text}" : ""}'
+                : 'POS, Vehicle No, E-Way Bill, PO Ref',
+            style: const TextStyle(fontSize: 11, color: StitchColors.textSecondary),
+            overflow: TextOverflow.ellipsis,
+          ),
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Divider(height: 12),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text('Place of Supply (POS)', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700)),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Text('Override', style: TextStyle(fontSize: 11, color: StitchColors.textSecondary)),
+                          Switch.adaptive(
+                            value: manualPosOverride,
+                            onChanged: (v) {
+                              setState(() {
+                                manualPosOverride = v;
+                                if (!v) {
+                                  placeOfSupply = shipToDifferent ? (shipToState ?? customerState) : customerState;
+                                }
+                              });
+                            },
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  DropdownButtonFormField<String>(
+                    key: ValueKey('pos-$effectivePos-$manualPosOverride'),
+                    initialValue: IndianStates.getName(effectivePos),
+                    decoration: inputDecoration(manualPosOverride ? 'Manual Place of Supply' : 'Auto POS (Sec 10 IGST Act)'),
+                    isDense: true,
+                    items: IndianStates.list
+                        .map((s) => DropdownMenuItem(
+                            value: s.name,
+                            child: Text('${s.name} (${s.code})', overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13))))
+                        .toList(),
+                    onChanged: manualPosOverride
+                        ? (v) {
+                            setState(() => placeOfSupply = v);
+                            _saveDraft();
+                          }
+                        : null,
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: vehicleNoController,
+                          decoration: inputDecoration('Vehicle No.', hint: 'e.g. MH12AB1234'),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextField(
+                          controller: ewayBillNoController,
+                          keyboardType: TextInputType.number,
+                          inputFormatters: [
+                            FilteringTextInputFormatter.digitsOnly,
+                            LengthLimitingTextInputFormatter(12),
+                          ],
+                          decoration: inputDecoration('E-Way Bill No.', hint: '12-digit number').copyWith(
+                            suffixIcon: () {
+                              if (verifyingEway) {
+                                return const Padding(
+                                  padding: EdgeInsets.all(12),
+                                  child: SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(strokeWidth: 2),
+                                  ),
+                                );
+                              }
+                              if (ewayVerification != null && ewayVerification!.valid && ewayVerification!.isGenuine) {
+                                return const Tooltip(
+                                  message: 'Verified Genuine via Sandbox.co.in',
+                                  child: Icon(Icons.verified_rounded, color: Color(0xFF16A34A), size: 22),
+                                );
+                              }
+                              final text = ewayBillNoController.text.trim();
+                              if (text.length == 12) {
+                                return IconButton(
+                                  icon: const Icon(Icons.shield_outlined, color: StitchColors.primary, size: 20),
+                                  tooltip: 'Verify on Sandbox.co.in',
+                                  onPressed: _verifyEwayBill,
+                                );
+                              }
+                              return null;
+                            }(),
+                            errorText: () {
+                              final text = ewayBillNoController.text.trim();
+                              if (text.isEmpty) return null;
+                              if (text.length < 12) {
+                                return '${12 - text.length} digits left';
+                              }
+                              final stateCode = text.substring(0, 2);
+                              if (!GstService.stateCodes.containsKey(stateCode)) {
+                                return 'Invalid state ($stateCode)';
+                              }
+                              return null;
+                            }(),
+                          ),
+                          onChanged: (val) {
+                            final clean = val.trim().replaceAll(' ', '');
+                            if (clean.length == 12) {
+                              if (!verifyingEway && (ewayVerification == null || ewayVerification!.ewbNo != clean)) {
+                                _verifyEwayBill();
+                              }
+                            } else {
+                              if (ewayVerification != null) {
+                                setState(() => ewayVerification = null);
+                              } else {
+                                setState(() {});
+                              }
+                            }
+                          },
+                          onSubmitted: (_) {
+                            final clean = ewayBillNoController.text.trim().replaceAll(' ', '');
+                            if (clean.length == 12 && !verifyingEway) {
+                              _verifyEwayBill();
+                            }
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (ewayVerification != null) ...[
+                    const SizedBox(height: 6),
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: ewayVerification!.valid
+                            ? const Color(0xFFF0FDF4)
+                            : const Color(0xFFFEF2F2),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: ewayVerification!.valid
+                              ? const Color(0xFF86EFAC)
+                              : const Color(0xFFFCA5A5),
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(
+                                ewayVerification!.valid
+                                    ? Icons.verified_user_rounded
+                                    : Icons.cancel_outlined,
+                                color: ewayVerification!.valid
+                                    ? const Color(0xFF16A34A)
+                                    : const Color(0xFFDC2626),
+                                size: 16,
+                              ),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  ewayVerification!.valid
+                                      ? 'Genuine E-Way Bill (${ewayVerification!.status}) • ${ewayVerification!.verifiedVia}'
+                                      : (ewayVerification!.error ?? 'Unverified E-Way Bill Number'),
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: ewayVerification!.valid
+                                        ? const Color(0xFF166534)
+                                        : const Color(0xFF991B1B),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          if (ewayVerification!.valid) ...[
+                            const SizedBox(height: 6),
+                            Wrap(
+                              spacing: 12,
+                              runSpacing: 4,
+                              children: [
+                                if (ewayVerification!.vehicleNo != null && ewayVerification!.vehicleNo!.isNotEmpty)
+                                  Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(Icons.directions_car_filled_outlined, size: 13, color: Color(0xFF15803D)),
+                                      const SizedBox(width: 4),
+                                      Text('Vehicle: ${ewayVerification!.vehicleNo}',
+                                          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Color(0xFF166534))),
+                                    ],
+                                  ),
+                                if (ewayVerification!.docNo != null && ewayVerification!.docNo!.isNotEmpty)
+                                  Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(Icons.receipt_outlined, size: 13, color: Color(0xFF15803D)),
+                                      const SizedBox(width: 4),
+                                      Text('Doc #: ${ewayVerification!.docNo}',
+                                          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Color(0xFF166534))),
+                                    ],
+                                  ),
+                                if (ewayVerification!.fromTrdName != null && ewayVerification!.fromTrdName!.isNotEmpty)
+                                  Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(Icons.storefront_outlined, size: 13, color: Color(0xFF15803D)),
+                                      const SizedBox(width: 4),
+                                      Text('Consignor: ${ewayVerification!.fromTrdName}',
+                                          style: const TextStyle(fontSize: 11, color: Color(0xFF166534))),
+                                    ],
+                                  ),
+                              ],
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: lrRrNoController,
+                          decoration: inputDecoration('LR / RR / B/L No.', hint: 'Transport doc #'),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextField(
+                          controller: poNumberController,
+                          decoration: inputDecoration('PO Number', hint: 'Buyer PO #'),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  InkWell(
+                    onTap: () async {
+                      final dt = poDate != null ? dateTimeFor(poDate!) : DateTime.now();
+                      final picked = await showDatePicker(
+                        context: context,
+                        initialDate: dt,
+                        firstDate: DateTime(dt.year - 2),
+                        lastDate: DateTime(dt.year + 2),
+                      );
+                      if (picked != null) {
+                        setState(() => poDate = isoDate(picked));
+                        _saveDraft();
+                      }
+                    },
+                    borderRadius: BorderRadius.circular(8),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                      decoration: BoxDecoration(
+                        border: Border.all(color: StitchColors.outline.withValues(alpha: 0.5)),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.event_note_outlined, size: 18, color: StitchColors.textSecondary),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              poDate != null ? 'PO Date: ${displayDate(poDate!)}' : 'Set Purchase Order Date (Optional)',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: poDate != null ? StitchColors.textPrimary : StitchColors.textSecondary,
+                                fontWeight: poDate != null ? FontWeight.w600 : FontWeight.normal,
+                              ),
+                            ),
+                          ),
+                          if (poDate != null)
+                            IconButton(
+                              icon: const Icon(Icons.clear_rounded, size: 16),
+                              visualDensity: VisualDensity.compact,
+                              padding: EdgeInsets.zero,
+                              onPressed: () {
+                                setState(() => poDate = null);
+                                _saveDraft();
+                              },
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  _buildComplianceQuickActions(),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTaxModeAndRcmCard() {
+    final q = quote;
+    final isTaxReg = business?.taxRegistered ?? false;
+    final isInterState = (q?.igst.paise ?? 0) > 0;
+
+    return AppCard(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(6),
+                decoration: BoxDecoration(
+                  color: StitchColors.primary.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: const Icon(Icons.account_balance_outlined, size: 18, color: StitchColors.primary),
+              ),
+              const SizedBox(width: 10),
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Reverse Charge (RCM)', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
+                    Text('Tax payable by recipient under Sec 9(3)/9(4)', style: TextStyle(fontSize: 11, color: StitchColors.textSecondary)),
+                  ],
+                ),
+              ),
+              Switch.adaptive(
+                value: reverseCharge,
+                onChanged: (v) {
+                  setState(() => reverseCharge = v);
+                  _saveDraft();
+                },
+              ),
+            ],
+          ),
+          if (isTaxReg) ...[
+            const Divider(height: 12),
+            Row(
+              children: [
+                const Text('GST Mode: ', style: TextStyle(fontSize: 11.5, color: StitchColors.textSecondary)),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: (isInterState ? const Color(0xFF6366F1) : StitchColors.primary).withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(5),
+                  ),
+                  child: Text(
+                    isInterState ? 'Inter-state (IGST)' : 'Intra-state (CGST + SGST)',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: isInterState ? const Color(0xFF4338CA) : StitchColors.primary,
+                    ),
+                  ),
+                ),
+                const Spacer(),
+                TextButton(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  ),
+                  onPressed: () {
+                    setState(() {
+                      manualIntraStateOverride = !(manualIntraStateOverride ?? !isInterState);
+                    });
+                  },
+                  child: Text(
+                    manualIntraStateOverride == null
+                        ? 'Override Mode'
+                        : (manualIntraStateOverride! ? 'Mode: Intra (Forced)' : 'Mode: Inter (Forced)'),
+                    style: const TextStyle(fontSize: 11),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final q = quote;
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('New sale'),
-        actions: [
-          IconButton(
-            tooltip: 'Scan barcode',
-            icon: const Icon(Icons.qr_code_scanner_rounded),
-            onPressed: _scanBarcode,
-          ),
-        ],
-      ),
+    return PhysicalBarcodeScannerListener(
+      onBarcodeScanned: _handleDirectBarcodeScan,
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text(widget.existingInvoiceId != null
+              ? (invoiceNumber != null ? 'Edit Invoice $invoiceNumber' : 'Edit Invoice')
+              : 'New sale'),
+          actions: [
+            IconButton(
+              tooltip: 'Hardware Barcode Scanner (USB/Bluetooth)',
+              icon: const Icon(Icons.qr_code_scanner_rounded),
+              onPressed: () => HardwareScannerDialog.show(context),
+            ),
+            IconButton(
+              tooltip: 'Camera barcode scanner',
+              icon: const Icon(Icons.camera_alt_outlined),
+              onPressed: _scanBarcode,
+            ),
+          ],
+        ),
       body: ListView(padding: const EdgeInsets.fromLTRB(16, 8, 16, 120), children: [
+        // Top Document Meta: Invoice Number & Date
+        Row(
+          children: [
+            Expanded(
+              child: AppCard(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                child: InkWell(
+                  onTap: _editInvoiceNumber,
+                  borderRadius: BorderRadius.circular(8),
+                  child: Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(6),
+                        decoration: BoxDecoration(
+                          color: StitchColors.primaryContainer,
+                          borderRadius: BorderRadius.circular(7),
+                        ),
+                        child: const Icon(Icons.tag_rounded, size: 16, color: StitchColors.primary),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text('Invoice No.', style: TextStyle(fontSize: 10, color: StitchColors.textSecondary, fontWeight: FontWeight.w600)),
+                            Text(
+                              invoiceNumber ?? 'INV-0001',
+                              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: StitchColors.primary),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        ),
+                      ),
+                      const Icon(Icons.edit_outlined, size: 14, color: StitchColors.primary),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: AppCard(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                child: InkWell(
+                  onTap: () async {
+                    final dt = dateTimeFor(invoiceDate);
+                    final picked = await showDatePicker(
+                      context: context,
+                      initialDate: dt,
+                      firstDate: DateTime(dt.year - 2),
+                      lastDate: DateTime(dt.year + 2),
+                    );
+                    if (picked != null) setState(() => invoiceDate = isoDate(picked));
+                  },
+                  borderRadius: BorderRadius.circular(8),
+                  child: Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(6),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF1F5F9),
+                          borderRadius: BorderRadius.circular(7),
+                        ),
+                        child: const Icon(Icons.calendar_today_rounded, size: 16, color: StitchColors.textSecondary),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text('Invoice Date', style: TextStyle(fontSize: 10, color: StitchColors.textSecondary, fontWeight: FontWeight.w600)),
+                            Text(
+                              displayDate(invoiceDate),
+                              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
         AppCard(
           padding: const EdgeInsets.all(14),
-          child: InkWell(
-            onTap: _pickCustomer,
-            borderRadius: BorderRadius.circular(10),
-            child: Row(children: [
-              if (customerName != null)
-                InitialsAvatar(customerName!, size: 38)
-              else
-                Container(
-                  width: 38,
-                  height: 38,
-                  decoration: BoxDecoration(color: StitchColors.surfaceVariant, borderRadius: BorderRadius.circular(11)),
-                  child: const Icon(Icons.person_outline_rounded, color: StitchColors.primary, size: 20),
-                ),
-              const SizedBox(width: 11),
-              Expanded(
-                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text(customerName ?? 'Walk-in customer',
-                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: customerName == null ? StitchColors.textSecondary : StitchColors.textPrimary)),
-                  Text(customerName == null ? 'Tap to choose a customer' : 'Tap to change',
-                      style: const TextStyle(fontSize: 11.5, color: StitchColors.textSecondary)),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              InkWell(
+                onTap: _pickCustomer,
+                borderRadius: BorderRadius.circular(10),
+                child: Row(children: [
+                  if (customerName != null)
+                    InitialsAvatar(customerName!, size: 38)
+                  else
+                    Container(
+                      width: 38,
+                      height: 38,
+                      decoration: BoxDecoration(color: StitchColors.surfaceVariant, borderRadius: BorderRadius.circular(11)),
+                      child: const Icon(Icons.person_outline_rounded, color: StitchColors.primary, size: 20),
+                    ),
+                  const SizedBox(width: 11),
+                  Expanded(
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      Text(customerName ?? 'Walk-in customer',
+                          style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: customerName == null ? StitchColors.textSecondary : StitchColors.textPrimary)),
+                      Text(customerName == null ? 'Tap to choose a customer' : 'Tap to change customer',
+                          style: const TextStyle(fontSize: 11.5, color: StitchColors.textSecondary)),
+                    ]),
+                  ),
+                  const Icon(Icons.chevron_right_rounded, color: StitchColors.textTertiary),
                 ]),
               ),
-              const Icon(Icons.chevron_right_rounded, color: StitchColors.textTertiary),
-            ]),
+              const Divider(height: 18),
+              const Row(
+                children: [
+                  Icon(Icons.receipt_long_outlined, size: 14, color: StitchColors.primary),
+                  SizedBox(width: 6),
+                  Text('Bill To / Buyer Address', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: StitchColors.textSecondary)),
+                ],
+              ),
+              const SizedBox(height: 6),
+              TextField(
+                controller: billingAddressController,
+                maxLines: 2,
+                decoration: inputDecoration('Billing Address (Street, Building, Area)'),
+                onChanged: (_) {
+                  setState(() {});
+                  _saveDraft();
+                },
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    flex: 3,
+                    child: TextField(
+                      controller: customerPhoneController,
+                      keyboardType: TextInputType.phone,
+                      decoration: inputDecoration('Phone / Mobile'),
+                      onChanged: (_) => _saveDraft(),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    flex: 4,
+                    child: TextField(
+                      controller: customerGstinController,
+                      textCapitalization: TextCapitalization.characters,
+                      decoration: inputDecoration('GSTIN (Optional)'),
+                      onChanged: (_) => _saveDraft(),
+                    ),
+                  ),
+                ],
+              ),
+            ],
           ),
         ),
-        const SizedBox(height: 12),
-        Row(children: [
-          const Expanded(child: Text('Items', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800))),
-          IconButton(
-            tooltip: 'Scan barcode',
-            icon: const Icon(Icons.qr_code_scanner_rounded, size: 20, color: StitchColors.primary),
-            onPressed: _scanBarcode,
-          ),
-          TextButton.icon(onPressed: _addItem, icon: const Icon(Icons.add_rounded, size: 18), label: const Text('Add item')),
-        ]),
-        if (lines.isEmpty)
+        const SizedBox(height: 10),
+        _buildShipToCard(),
+        const SizedBox(height: 10),
+        _buildTransportAndStatutoryCard(),
+        const SizedBox(height: 10),
+        _buildTaxModeAndRcmCard(),
+        const SizedBox(height: 14),
+        Row(
+          children: [
+            const Text(
+              'Items',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: StitchColors.textPrimary),
+            ),
+            if (lines.isNotEmpty) ...[
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: StitchColors.primary.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  '${lines.length}',
+                  style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: StitchColors.primary),
+                ),
+              ),
+            ],
+            const Spacer(),
+            IconButton(
+              tooltip: 'Scan barcode',
+              icon: const Icon(Icons.qr_code_scanner_rounded, size: 20, color: StitchColors.primary),
+              onPressed: _scanBarcode,
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        if (lines.isEmpty && charges.isEmpty)
           AppEmptyState(
             icon: Icons.shopping_cart_outlined,
             title: 'No items yet',
-            subtitle: 'Choose a product from inventory or scan barcode',
+            subtitle: 'Choose a product from inventory, scan barcode, or add charges/TCS',
             action: Wrap(
               spacing: 8,
               runSpacing: 8,
@@ -855,6 +2553,16 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
                   ),
                 ),
                 OutlinedButton.icon(
+                  onPressed: _addCharge,
+                  icon: const Icon(Icons.toll_outlined, size: 16),
+                  label: const Text('Add Charge / TCS'),
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    foregroundColor: StitchColors.primary,
+                    side: BorderSide(color: StitchColors.primary.withValues(alpha: 0.5)),
+                  ),
+                ),
+                OutlinedButton.icon(
                   onPressed: _scanBarcode,
                   icon: const Icon(Icons.qr_code_scanner_rounded, size: 16),
                   label: const Text('Scan Barcode'),
@@ -867,11 +2575,152 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
               ],
             ),
           )
-        else
+        else ...[
           ...lines.map((l) => Padding(
                 padding: const EdgeInsets.only(bottom: 8),
                 child: _LineTile(line: l, onTap: () => _editLine(l), onRemove: () => _removeLine(l)),
               )),
+          const SizedBox(height: 4),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _addItem,
+                  icon: const Icon(Icons.add_rounded, size: 18),
+                  label: const Text('Add Product'),
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(vertical: 10),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                    side: BorderSide(color: StitchColors.primary.withValues(alpha: 0.6)),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _addCharge,
+                  icon: const Icon(Icons.toll_outlined, size: 16),
+                  label: const Text('Add Charge / TCS'),
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(vertical: 10),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                    side: BorderSide(color: StitchColors.outline.withValues(alpha: 0.8)),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (charges.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            AppCard(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.receipt_outlined, size: 16, color: StitchColors.primary),
+                      const SizedBox(width: 6),
+                      const Text(
+                        'Additional Charges & TCS',
+                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: StitchColors.primary),
+                      ),
+                      const Spacer(),
+                      TextButton.icon(
+                        onPressed: _addCharge,
+                        icon: const Icon(Icons.add_rounded, size: 14),
+                        label: const Text('Add', style: TextStyle(fontSize: 12)),
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const Divider(height: 14),
+                  ...charges.asMap().entries.map((entry) {
+                    final idx = entry.key;
+                    final c = entry.value;
+                    return Material(
+                      color: Colors.transparent,
+                      child: InkWell(
+                        onTap: () => _addCharge(c, idx),
+                        borderRadius: BorderRadius.circular(8),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
+                          child: Row(
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.all(6),
+                                decoration: BoxDecoration(
+                                  color: (c.isTcs ? const Color(0xFF7C3AED) : StitchColors.primary).withValues(alpha: 0.1),
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Icon(
+                                  c.isTcs ? Icons.account_balance_outlined : Icons.local_shipping_outlined,
+                                  size: 15,
+                                  color: c.isTcs ? const Color(0xFF7C3AED) : StitchColors.primary,
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Flexible(
+                                          child: Text(
+                                            c.name,
+                                            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                        ),
+                                        if (c.isTcs) ...[
+                                          const SizedBox(width: 6),
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                                            decoration: BoxDecoration(
+                                              color: const Color(0xFF7C3AED).withValues(alpha: 0.1),
+                                              borderRadius: BorderRadius.circular(4),
+                                            ),
+                                            child: const Text('Sec 206C',
+                                                style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w700, color: Color(0xFF7C3AED))),
+                                          ),
+                                        ],
+                                        const SizedBox(width: 6),
+                                        const Icon(Icons.edit_outlined, size: 13, color: StitchColors.textTertiary),
+                                      ],
+                                    ),
+                                    if (c.gstRate > 0 || c.hsn != null)
+                                      Text(
+                                        '${c.hsn != null ? "SAC: ${c.hsn} • " : ""}GST: ${c.gstRate}%',
+                                        style: const TextStyle(fontSize: 11, color: StitchColors.textSecondary),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                              Text(formatPaise(c.amount), style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
+                              const SizedBox(width: 4),
+                              IconButton(
+                                icon: const Icon(Icons.close_rounded, size: 16, color: StitchColors.error),
+                                visualDensity: VisualDensity.compact,
+                                padding: EdgeInsets.zero,
+                                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                                onPressed: () => _removeCharge(c),
+                                tooltip: 'Remove charge',
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    );
+                  }),
+                ],
+              ),
+            ),
+          ],
+        ],
         if (q != null) ...[
           const SizedBox(height: 8),
           AppCard(
@@ -886,15 +2735,21 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
                 _summaryRow('SGST', formatPaise(q.sgst.paise)),
               ],
               if (q.igst.paise > 0) _summaryRow('IGST', formatPaise(q.igst.paise)),
+              if (q.chargesSubtotal.paise > 0)
+                _summaryRow('Additional charges', formatPaise(q.chargesSubtotal.paise)),
+              if (q.chargesTax.paise > 0)
+                _summaryRow('Charges GST', formatPaise(q.chargesTax.paise)),
+              if (q.tcsTotal.paise > 0)
+                _summaryRow('TCS (Sec 206C)', formatPaise(q.tcsTotal.paise)),
               if (q.roundOff.paise != 0)
                 _summaryRow('Round off', '${q.roundOff.paise > 0 ? '+' : '-'}${formatPaise(q.roundOff.paise.abs())}'),
               const Divider(height: 16),
               _summaryRow('Grand total', formatPaise(q.total.paise), bold: true),
-              if (customerState == null && (business?.taxRegistered ?? false))
-                const Padding(
-                  padding: EdgeInsets.only(top: 8),
-                  child: Text('No customer state selected — applying interstate GST.',
-                      style: TextStyle(fontSize: 11, color: StitchColors.warning)),
+              if (customerState == null && business?.state != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text('Walk-in customer — local intra-state GST applies (${business!.state}).',
+                      style: const TextStyle(fontSize: 11, color: StitchColors.textSecondary)),
                 ),
             ]),
           ),
@@ -908,9 +2763,9 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
                 Text(formatPaise(q?.total.paise ?? 0), style: moneyStyle(fontSize: 18, weight: FontWeight.w800, color: StitchColors.textPrimary)),
                 Text(
-                  lines.isEmpty
+                  lines.isEmpty && charges.isEmpty
                       ? 'No items added'
-                      : '${lines.length} ${lines.length == 1 ? "item" : "items"}',
+                      : '${lines.length} ${lines.length == 1 ? "item" : "items"}${charges.isNotEmpty ? " • ${charges.length} ${charges.length == 1 ? 'charge' : 'charges'}" : ""}',
                   style: const TextStyle(fontSize: 11, color: StitchColors.textSecondary),
                 ),
               ]),
@@ -918,16 +2773,21 @@ class _InvoiceBuilderScreenState extends State<InvoiceBuilderScreen> {
             Expanded(
               child: AsyncButton(
                 loading: saving,
-                icon: lines.isEmpty ? Icons.add_rounded : Icons.receipt_long_rounded,
-                label: lines.isEmpty ? 'Add items' : 'Save & checkout',
-                backgroundColor: lines.isEmpty ? const Color(0xFF4A6DA7) : StitchColors.primary,
-                onPressed: lines.isEmpty ? _addItem : _checkout,
+                icon: (lines.isEmpty && charges.isEmpty)
+                    ? Icons.add_rounded
+                    : (widget.existingInvoiceId != null ? Icons.save_rounded : Icons.receipt_long_rounded),
+                label: (lines.isEmpty && charges.isEmpty)
+                    ? 'Add items'
+                    : (widget.existingInvoiceId != null ? 'Update invoice' : 'Save & checkout'),
+                backgroundColor: (lines.isEmpty && charges.isEmpty) ? const Color(0xFF4A6DA7) : StitchColors.primary,
+                onPressed: (lines.isEmpty && charges.isEmpty) ? _addItem : _checkout,
               ),
             ),
           ]),
         ),
       ),
-    );
+    ),
+  );
   }
 
   Widget _invoiceDiscountRow(QuoteResult q) => Padding(
@@ -1058,7 +2918,9 @@ class _LineTile extends StatelessWidget {
       price: line.price,
       discountPercent: line.discountPercent,
       gstRate: line.gstRate,
+      taxIncluded: line.taxIncluded,
     ));
+    final isCustomCharge = line.product.id == null;
     return InkWell(
       onTap: onTap,
       borderRadius: BorderRadius.circular(12),
@@ -1067,10 +2929,39 @@ class _LineTile extends StatelessWidget {
         child: Row(children: [
           Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(line.product.name, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
+              Row(
+                children: [
+                  Flexible(
+                    child: Text(line.product.name,
+                        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                        overflow: TextOverflow.ellipsis),
+                  ),
+                  if (isCustomCharge) ...[
+                    const SizedBox(width: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                      decoration: BoxDecoration(
+                        color: StitchColors.primary.withValues(alpha: 0.1),
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: const Text('CHARGE / TCS',
+                          style: TextStyle(fontSize: 9, fontWeight: FontWeight.w800, color: StitchColors.primary)),
+                    ),
+                  ],
+                ],
+              ),
               const SizedBox(height: 3),
-              Text('${_qty(line.qty)} × ${formatPaise(line.price)}  ${line.discountPercent > 0 ? '· ${_qty(line.discountPercent)}% off  ' : ''}${line.gstRate > 0 ? '· GST ${line.gstRate}%' : ''}',
-                  style: const TextStyle(fontSize: 11.5, color: StitchColors.textSecondary)),
+              Builder(builder: (context) {
+                final unitStr = line.unit ?? line.product.unit;
+                final qtyWithUnit = unitStr.isNotEmpty
+                    ? '${_qty(line.qty)} $unitStr'
+                    : _qty(line.qty);
+                final gstStr = line.gstRate > 0
+                    ? (line.taxIncluded ? '· GST ${line.gstRate}% (Incl.)' : '· GST ${line.gstRate}%')
+                    : '· GST 0%';
+                return Text('$qtyWithUnit × ${formatPaise(line.price)}  ${line.discountPercent > 0 ? '· ${_qty(line.discountPercent)}% off  ' : ''}$gstStr',
+                    style: const TextStyle(fontSize: 11.5, color: StitchColors.textSecondary));
+              }),
             ]),
           ),
           Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
@@ -1094,27 +2985,47 @@ class _LineEditorSheet extends StatefulWidget {
 }
 
 class _LineEditorSheetState extends State<_LineEditorSheet> {
+  late final TextEditingController nameController;
   late final TextEditingController qtyController;
   late final TextEditingController priceController;
   late final TextEditingController discountController;
   late final TextEditingController batchController;
   late final TextEditingController serialController;
   late int gstRate;
+  late bool taxIncluded;
+  String? unit;
+  String? qtyError;
+  String? priceError;
 
   @override
   void initState() {
     super.initState();
     final line = widget.line;
+    nameController = TextEditingController(text: line.product.name);
     qtyController = TextEditingController(text: _qty(line.qty));
     priceController = TextEditingController(text: line.price == 0 ? '' : (line.price / 100).toStringAsFixed(2));
     discountController = TextEditingController(text: line.discountPercent == 0 ? '' : _qty(line.discountPercent));
     batchController = TextEditingController(text: line.batch ?? '');
     serialController = TextEditingController(text: line.serial ?? '');
     gstRate = line.gstRate;
+    taxIncluded = line.taxIncluded;
+    unit = line.unit ?? line.product.unit;
+
+    qtyController.addListener(_onFieldChanged);
+    priceController.addListener(_onFieldChanged);
+    discountController.addListener(_onFieldChanged);
+  }
+
+  void _onFieldChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
+    qtyController.removeListener(_onFieldChanged);
+    priceController.removeListener(_onFieldChanged);
+    discountController.removeListener(_onFieldChanged);
+    nameController.dispose();
     qtyController.dispose();
     priceController.dispose();
     discountController.dispose();
@@ -1124,16 +3035,38 @@ class _LineEditorSheetState extends State<_LineEditorSheet> {
   }
 
   void _apply() {
-    final qty = double.tryParse(qtyController.text.trim());
+    final cleanQty = qtyController.text.replaceAll(',', '').trim();
+    final qty = double.tryParse(cleanQty);
     final price = _toPaise(priceController.text);
-    if (qty == null || qty <= 0 || price <= 0) return;
+    var hasError = false;
+    if (qty == null || qty <= 0) {
+      setState(() => qtyError = 'Enter valid qty');
+      hasError = true;
+    }
+    if (price <= 0) {
+      setState(() => priceError = 'Enter valid price/amount');
+      hasError = true;
+    }
+    if (hasError) return;
+
+    final updatedProduct = widget.line.product.id == null
+        ? Product(
+            id: null,
+            name: nameController.text.trim().isEmpty ? widget.line.product.name : nameController.text.trim(),
+            hsn: widget.line.product.hsn,
+            salePrice: price,
+            gstRate: gstRate,
+            taxIncluded: taxIncluded,
+          )
+        : widget.line.product;
     final update = _LineEdit(
-      product: widget.line.product,
-      qty: qty,
+      product: updatedProduct,
+      qty: qty!,
       price: price,
-      discountPercent: double.tryParse(discountController.text.trim()) ?? 0,
+      discountPercent: double.tryParse(discountController.text.replaceAll('%', '').trim()) ?? 0,
       gstRate: gstRate,
-      taxIncluded: widget.line.taxIncluded,
+      taxIncluded: taxIncluded,
+      unit: unit,
       batch: batchController.text.trim().isEmpty ? null : batchController.text.trim(),
       serial: serialController.text.trim().isEmpty ? null : serialController.text.trim(),
     );
@@ -1142,7 +3075,8 @@ class _LineEditorSheetState extends State<_LineEditorSheet> {
   }
 
   static int _toPaise(String s) {
-    final v = double.tryParse(s.trim());
+    final clean = s.replaceAll('₹', '').replaceAll(',', '').replaceAll(' ', '').trim();
+    final v = double.tryParse(clean);
     return v == null ? 0 : (v * 100).round();
   }
 
@@ -1157,8 +3091,24 @@ class _LineEditorSheetState extends State<_LineEditorSheet> {
         child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
           child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(line.product.name, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
-            const SizedBox(height: 14),
+            Center(
+              child: Container(
+                width: 36,
+                height: 4,
+                margin: const EdgeInsets.only(bottom: 12),
+                decoration: BoxDecoration(
+                  color: StitchColors.outline.withValues(alpha: 0.5),
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+            if (line.product.id == null) ...[
+              TextField(controller: nameController, decoration: inputDecoration('Charge / Description')),
+              const SizedBox(height: 12),
+            ] else ...[
+              Text(line.product.name, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+              const SizedBox(height: 14),
+            ],
             if (line.product.hasBatch) ...[
               AppTextField(
                 controller: batchController,
@@ -1174,9 +3124,63 @@ class _LineEditorSheetState extends State<_LineEditorSheet> {
               const SizedBox(height: 12),
             ],
             Row(children: [
-              Expanded(child: TextField(controller: qtyController, keyboardType: TextInputType.number, decoration: inputDecoration('Quantity'))),
-              const SizedBox(width: 12),
-              Expanded(child: TextField(controller: priceController, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: inputDecoration('Unit price'))),
+              Expanded(
+                flex: 3,
+                child: TextField(
+                  controller: qtyController,
+                  keyboardType: TextInputType.number,
+                  onChanged: (_) {
+                    if (qtyError != null) setState(() => qtyError = null);
+                  },
+                  decoration: inputDecoration('Quantity').copyWith(errorText: qtyError),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                flex: 2,
+                child: DropdownButtonFormField<String>(
+                  key: ValueKey('unit-$unit'),
+                  initialValue: (unit != null && kStandardUnits.any((u) => u.code == unit)) ? unit : null,
+                  decoration: inputDecoration('Unit'),
+                  isDense: true,
+                  selectedItemBuilder: (context) {
+                    return [
+                      const Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text('None', style: TextStyle(fontSize: 13, color: StitchColors.textSecondary), overflow: TextOverflow.ellipsis),
+                      ),
+                      ...kStandardUnits.map((u) => Align(
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              u.code,
+                              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          )),
+                    ];
+                  },
+                  items: [
+                    const DropdownMenuItem(value: null, child: Text('None', style: TextStyle(fontSize: 13))),
+                    ...kStandardUnits.map((u) => DropdownMenuItem(
+                          value: u.code,
+                          child: Text('${u.code}  ·  ${u.name}', style: const TextStyle(fontSize: 13), overflow: TextOverflow.ellipsis),
+                        )),
+                  ],
+                  onChanged: (val) => setState(() => unit = val),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                flex: 3,
+                child: TextField(
+                  controller: priceController,
+                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  onChanged: (_) {
+                    if (priceError != null) setState(() => priceError = null);
+                  },
+                  decoration: inputDecoration(line.product.id == null ? 'Amount (₹)' : 'Unit price').copyWith(errorText: priceError),
+                ),
+              ),
             ]),
             const SizedBox(height: 12),
             Row(children: [
@@ -1184,6 +3188,7 @@ class _LineEditorSheetState extends State<_LineEditorSheet> {
               const SizedBox(width: 12),
               Expanded(
                 child: DropdownButtonFormField<int>(
+                  key: ValueKey('edit-line-gst-$gstRate'),
                   initialValue: gstRate,
                   decoration: inputDecoration('GST %'),
                   items: const [
@@ -1197,12 +3202,818 @@ class _LineEditorSheetState extends State<_LineEditorSheet> {
                 ),
               ),
             ]),
+            const SizedBox(height: 12),
+            Container(
+              decoration: BoxDecoration(
+                color: StitchColors.surfaceVariant.withValues(alpha: 0.5),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: StitchColors.outline.withValues(alpha: 0.3)),
+              ),
+              padding: const EdgeInsets.all(3),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: InkWell(
+                      onTap: () => setState(() => taxIncluded = false),
+                      borderRadius: BorderRadius.circular(8),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(vertical: 7),
+                        decoration: BoxDecoration(
+                          color: !taxIncluded ? Colors.white : Colors.transparent,
+                          borderRadius: BorderRadius.circular(7),
+                          boxShadow: !taxIncluded
+                              ? [BoxShadow(color: Colors.black.withValues(alpha: 0.06), blurRadius: 4, offset: const Offset(0, 1))]
+                              : null,
+                        ),
+                        alignment: Alignment.center,
+                        child: Text(
+                          '+ GST (Excl. Tax)',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: !taxIncluded ? FontWeight.w700 : FontWeight.w500,
+                            color: !taxIncluded ? StitchColors.primary : StitchColors.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  Expanded(
+                    child: InkWell(
+                      onTap: () => setState(() => taxIncluded = true),
+                      borderRadius: BorderRadius.circular(8),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(vertical: 7),
+                        decoration: BoxDecoration(
+                          color: taxIncluded ? Colors.white : Colors.transparent,
+                          borderRadius: BorderRadius.circular(7),
+                          boxShadow: taxIncluded
+                              ? [BoxShadow(color: Colors.black.withValues(alpha: 0.06), blurRadius: 4, offset: const Offset(0, 1))]
+                              : null,
+                        ),
+                        alignment: Alignment.center,
+                        child: Text(
+                          'Inc. GST (Incl. Tax)',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: taxIncluded ? FontWeight.w700 : FontWeight.w500,
+                            color: taxIncluded ? StitchColors.primary : StitchColors.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+            Builder(builder: (context) {
+              final cleanQty = qtyController.text.replaceAll(',', '').trim();
+              final qty = double.tryParse(cleanQty) ?? 0;
+              final price = _toPaise(priceController.text);
+              final disc = double.tryParse(discountController.text.replaceAll('%', '').trim()) ?? 0;
+              final calc = BillingEngine.calculateLine(LineCalcInput(
+                quantity: qty,
+                price: price,
+                discountPercent: disc,
+                gstRate: gstRate,
+                taxIncluded: taxIncluded,
+              ));
+              final totalPaise = calc.taxable.paise + calc.tax.paise;
+
+              return Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                decoration: BoxDecoration(
+                  color: StitchColors.primary.withValues(alpha: 0.05),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: StitchColors.primary.withValues(alpha: 0.15)),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('Taxable: ${formatPaise(calc.taxable.paise)}',
+                            style: const TextStyle(fontSize: 12, color: StitchColors.textSecondary)),
+                        if (gstRate > 0)
+                          Text(
+                            'GST ($gstRate%): +${formatPaise(calc.tax.paise)} ${taxIncluded ? "(incl.)" : ""}',
+                            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: StitchColors.primary),
+                          ),
+                      ],
+                    ),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        const Text('Line Total', style: TextStyle(fontSize: 10.5, color: StitchColors.textSecondary)),
+                        Text(
+                          formatPaise(totalPaise),
+                          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: StitchColors.primary),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              );
+            }),
             const SizedBox(height: 18),
             SizedBox(
               width: double.infinity,
               child: FilledButton(onPressed: _apply, child: const Text('Apply')),
             ),
           ]),
+        ),
+      ),
+    );
+  }
+}
+
+class _ChargeEditorSheet extends StatefulWidget {
+  const _ChargeEditorSheet({
+    this.existingCharge,
+    this.editIndex,
+    required this.currentInvoiceBase,
+    this.onDelete,
+    required this.onSave,
+  });
+
+  final InvoiceCharge? existingCharge;
+  final int? editIndex;
+  final double currentInvoiceBase;
+  final VoidCallback? onDelete;
+  final ValueChanged<InvoiceCharge> onSave;
+
+  @override
+  State<_ChargeEditorSheet> createState() => _ChargeEditorSheetState();
+}
+
+class _ChargeEditorSheetState extends State<_ChargeEditorSheet> {
+  late final TextEditingController nameController;
+  late final TextEditingController amountController;
+  late final TextEditingController baseAmountController;
+  late final TextEditingController percentController;
+  late final TextEditingController hsnController;
+
+  late bool isPercentMode;
+  late String selectedPreset;
+  late int gstRate;
+  String? amountError;
+  bool _isRecalculating = false;
+
+  static const List<Map<String, dynamic>> _presets = [
+    {
+      'name': 'Delivery / Shipping',
+      'label': 'Shipping',
+      'icon': Icons.local_shipping_outlined,
+      'hsn': '9965',
+      'gst': 18,
+      'isPercent': false,
+    },
+    {
+      'name': 'TCS (Tax Collected at Source)',
+      'label': 'TCS (Sec 206C)',
+      'icon': Icons.account_balance_outlined,
+      'hsn': '9999',
+      'gst': 0,
+      'isPercent': true,
+    },
+    {
+      'name': 'Packaging & Forwarding',
+      'label': 'Packaging',
+      'icon': Icons.inventory_2_outlined,
+      'hsn': '9968',
+      'gst': 18,
+      'isPercent': false,
+    },
+    {
+      'name': 'Installation / Labour',
+      'label': 'Labour / Service',
+      'icon': Icons.build_circle_outlined,
+      'hsn': '9987',
+      'gst': 18,
+      'isPercent': false,
+    },
+    {
+      'name': 'Handling Fee',
+      'label': 'Handling',
+      'icon': Icons.handshake_outlined,
+      'hsn': '9997',
+      'gst': 18,
+      'isPercent': false,
+    },
+    {
+      'name': 'Custom Charge',
+      'label': 'Custom',
+      'icon': Icons.edit_note_rounded,
+      'hsn': '',
+      'gst': 0,
+      'isPercent': false,
+    },
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    final existing = widget.existingCharge;
+    final isEditing = existing != null;
+
+    final initialName = isEditing ? existing.name : 'Delivery / Shipping';
+    final initialAmt = isEditing && existing.amount > 0 ? (existing.amount / 100.0).toStringAsFixed(2) : '';
+    final initialHsn = isEditing ? (existing.hsn ?? '') : '9965';
+    gstRate = isEditing ? existing.gstRate : 18;
+
+    selectedPreset = isEditing
+        ? (existing.isTcs ? 'TCS (Tax Collected at Source)' : existing.name)
+        : 'Delivery / Shipping';
+
+    isPercentMode = isEditing && existing.isTcs;
+
+    final baseStr = widget.currentInvoiceBase > 0 ? widget.currentInvoiceBase.toStringAsFixed(2) : '';
+    final defaultPct = (selectedPreset.contains('TCS') || initialName.toLowerCase().contains('tcs')) ? '0.1' : '1.0';
+
+    nameController = TextEditingController(text: initialName);
+    amountController = TextEditingController(text: initialAmt);
+    baseAmountController = TextEditingController(text: baseStr);
+    percentController = TextEditingController(text: defaultPct);
+    hsnController = TextEditingController(text: initialHsn);
+
+    if (isPercentMode && initialAmt.isEmpty) {
+      _recalculatePercent();
+    }
+
+    baseAmountController.addListener(_onPercentInputsChanged);
+    percentController.addListener(_onPercentInputsChanged);
+  }
+
+  void _onPercentInputsChanged() {
+    if (!isPercentMode || _isRecalculating) return;
+    _recalculatePercent();
+  }
+
+  void _recalculatePercent() {
+    final base = double.tryParse(baseAmountController.text.trim()) ?? 0.0;
+    final pct = double.tryParse(percentController.text.trim()) ?? 0.0;
+    if (base > 0 && pct > 0) {
+      final calc = (base * pct) / 100.0;
+      final rounded = (calc * 100).round() / 100.0;
+      _isRecalculating = true;
+      amountController.text = rounded.toStringAsFixed(2);
+      _isRecalculating = false;
+    }
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    baseAmountController.removeListener(_onPercentInputsChanged);
+    percentController.removeListener(_onPercentInputsChanged);
+    nameController.dispose();
+    amountController.dispose();
+    baseAmountController.dispose();
+    percentController.dispose();
+    hsnController.dispose();
+    super.dispose();
+  }
+
+  void _selectPreset(Map<String, dynamic> p) {
+    setState(() {
+      selectedPreset = p['name'] as String;
+      if (selectedPreset == 'Custom Charge') {
+        nameController.text = '';
+        hsnController.text = '';
+        gstRate = 0;
+        isPercentMode = false;
+        amountController.text = '';
+      } else {
+        nameController.text = p['name'] as String;
+        hsnController.text = p['hsn'] as String;
+        gstRate = p['gst'] as int;
+        isPercentMode = p['isPercent'] == true;
+        if (isPercentMode) {
+          percentController.text = selectedPreset.contains('TCS') ? '0.1' : '1.0';
+          if (baseAmountController.text.isEmpty && widget.currentInvoiceBase > 0) {
+            baseAmountController.text = widget.currentInvoiceBase.toStringAsFixed(2);
+          }
+          _recalculatePercent();
+        }
+      }
+    });
+  }
+
+  void _submit() {
+    final rawName = nameController.text.trim();
+    final effectiveName = rawName.isNotEmpty
+        ? rawName
+        : (selectedPreset != 'Custom Charge' ? selectedPreset : 'Extra Charge');
+    final cleanAmtStr = amountController.text
+        .replaceAll('₹', '')
+        .replaceAll(',', '')
+        .replaceAll(' ', '')
+        .trim();
+    final amt = double.tryParse(cleanAmtStr);
+    if (amt == null || amt <= 0) {
+      setState(() {
+        amountError = 'Enter a valid amount';
+      });
+      return;
+    }
+    final pricePaise = (amt * 100).round();
+    final isTcsCharge = selectedPreset.contains('TCS') || effectiveName.toLowerCase().contains('tcs');
+    final newCharge = InvoiceCharge(
+      name: effectiveName,
+      amount: pricePaise,
+      gstRate: gstRate,
+      hsn: hsnController.text.trim().isEmpty ? null : hsnController.text.trim(),
+      chargeType: isTcsCharge ? 'tcs' : 'charge',
+    );
+
+    widget.onSave(newCharge);
+    Navigator.of(context).pop();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isEditing = widget.existingCharge != null;
+    final isTcs = selectedPreset.contains('TCS') || nameController.text.toLowerCase().contains('tcs');
+    final accentColor = isTcs ? const Color(0xFF7C3AED) : StitchColors.primary;
+
+    return Container(
+      decoration: const BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      child: SafeArea(
+        child: Padding(
+          padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Center(
+                  child: Container(
+                    width: 40,
+                    height: 4,
+                    margin: const EdgeInsets.only(bottom: 16),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFE2E8F0),
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+                // Header Row
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: accentColor.withValues(alpha: 0.1),
+                        shape: BoxShape.circle,
+                      ),
+                      child: Icon(
+                        isTcs ? Icons.account_balance_outlined : Icons.toll_outlined,
+                        color: accentColor,
+                        size: 22,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            isEditing ? 'Edit Additional Charge / TCS' : 'Add Additional Charge / TCS',
+                            style: const TextStyle(fontSize: 16.5, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
+                          ),
+                          Text(
+                            isEditing ? 'Update amount, percentage or tax details' : 'Shipping, packaging, labour, or statutory TCS',
+                            style: const TextStyle(fontSize: 11.5, color: StitchColors.textSecondary),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (isEditing && widget.onDelete != null)
+                      IconButton(
+                        icon: const Icon(Icons.delete_outline_rounded, size: 20, color: StitchColors.error),
+                        tooltip: 'Remove Charge',
+                        onPressed: () {
+                          widget.onDelete!();
+                          Navigator.of(context).pop();
+                        },
+                      ),
+                    IconButton(
+                      icon: const Icon(Icons.close_rounded, size: 20, color: StitchColors.textSecondary),
+                      onPressed: () => Navigator.of(context).pop(),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+
+                // Presets Horizontal Row
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: _presets.map((p) {
+                      final isSelected = selectedPreset == p['name'];
+                      return Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: ChoiceChip(
+                          avatar: Icon(p['icon'] as IconData, size: 14, color: isSelected ? Colors.white : StitchColors.textSecondary),
+                          label: Text(p['label'] as String),
+                          labelStyle: TextStyle(
+                            fontSize: 12,
+                            fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+                            color: isSelected ? Colors.white : StitchColors.textPrimary,
+                          ),
+                          selected: isSelected,
+                          selectedColor: (p['name'] as String).contains('TCS') ? const Color(0xFF7C3AED) : StitchColors.primary,
+                          backgroundColor: const Color(0xFFF1F5F9),
+                          showCheckmark: false,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20), side: BorderSide.none),
+                          onSelected: (val) {
+                            if (val) _selectPreset(p);
+                          },
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ),
+                const SizedBox(height: 16),
+
+                // Charge Name Field
+                TextField(
+                  controller: nameController,
+                  decoration: inputDecoration('Charge Name / Description', hint: 'e.g. Delivery Charge, TCS @ 0.1%'),
+                ),
+                const SizedBox(height: 14),
+
+                // Mode Selector Toggle (Fixed vs Percent)
+                Container(
+                  height: 40,
+                  padding: const EdgeInsets.all(3),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF1F5F9),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: StitchColors.outline),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: InkWell(
+                          onTap: () => setState(() => isPercentMode = false),
+                          borderRadius: BorderRadius.circular(8),
+                          child: Container(
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: !isPercentMode ? Colors.white : Colors.transparent,
+                              borderRadius: BorderRadius.circular(8),
+                              boxShadow: !isPercentMode
+                                  ? [BoxShadow(color: Colors.black.withValues(alpha: 0.05), blurRadius: 3, offset: const Offset(0, 1))]
+                                  : null,
+                            ),
+                            child: Text(
+                              'Fixed Amount (₹)',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: !isPercentMode ? FontWeight.w700 : FontWeight.w500,
+                                color: !isPercentMode ? StitchColors.primary : StitchColors.textSecondary,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      Expanded(
+                        child: InkWell(
+                          onTap: () {
+                            setState(() {
+                              isPercentMode = true;
+                              if (baseAmountController.text.isEmpty && widget.currentInvoiceBase > 0) {
+                                baseAmountController.text = widget.currentInvoiceBase.toStringAsFixed(2);
+                              }
+                              _recalculatePercent();
+                            });
+                          },
+                          borderRadius: BorderRadius.circular(8),
+                          child: Container(
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: isPercentMode ? Colors.white : Colors.transparent,
+                              borderRadius: BorderRadius.circular(8),
+                              boxShadow: isPercentMode
+                                  ? [BoxShadow(color: Colors.black.withValues(alpha: 0.05), blurRadius: 3, offset: const Offset(0, 1))]
+                                  : null,
+                            ),
+                            child: Text(
+                              '% Calculate from Amount',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: isPercentMode ? FontWeight.w700 : FontWeight.w500,
+                                color: isPercentMode ? accentColor : StitchColors.textSecondary,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+
+                // If in Percent Mode: Base Amount & Rate (%) inputs
+                if (isPercentMode) ...[
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        flex: 3,
+                        child: TextField(
+                          controller: baseAmountController,
+                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                          decoration: inputDecoration('Main / Bill Amount (₹)', hint: '0.00'),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        flex: 2,
+                        child: TextField(
+                          controller: percentController,
+                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                          decoration: inputDecoration('Rate (%)', hint: '0.1'),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+
+                  // Helper buttons and quick rate chips
+                  Row(
+                    children: [
+                      if (widget.currentInvoiceBase > 0 &&
+                          baseAmountController.text.trim() != widget.currentInvoiceBase.toStringAsFixed(2))
+                        Padding(
+                          padding: const EdgeInsets.only(right: 8),
+                          child: InkWell(
+                            onTap: () {
+                              baseAmountController.text = widget.currentInvoiceBase.toStringAsFixed(2);
+                              _recalculatePercent();
+                            },
+                            borderRadius: BorderRadius.circular(6),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: StitchColors.primary.withValues(alpha: 0.08),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(Icons.sync_rounded, size: 13, color: StitchColors.primary),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    'Use Bill Total (₹${widget.currentInvoiceBase.toStringAsFixed(2)})',
+                                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: StitchColors.primary),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      Expanded(
+                        child: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: (isTcs
+                                    ? ['0.075', '0.1', '0.5', '1.0', '2.0']
+                                    : ['0.5', '1.0', '2.0', '5.0', '10.0', '18.0'])
+                                .map((pct) {
+                              final isSelected = percentController.text.trim() == pct;
+                              return Padding(
+                                padding: const EdgeInsets.only(right: 6),
+                                child: InkWell(
+                                  onTap: () {
+                                    percentController.text = pct;
+                                    _recalculatePercent();
+                                  },
+                                  borderRadius: BorderRadius.circular(16),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                                    decoration: BoxDecoration(
+                                      color: isSelected ? accentColor : const Color(0xFFF1F5F9),
+                                      borderRadius: BorderRadius.circular(16),
+                                    ),
+                                    child: Text(
+                                      '$pct%',
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+                                        color: isSelected ? Colors.white : StitchColors.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              );
+                            }).toList(),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+
+                  // Live Calculated Result Banner
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                    decoration: BoxDecoration(
+                      color: isTcs ? const Color(0xFFFAF5FF) : const Color(0xFFF0FDF4),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: isTcs ? const Color(0xFFE9D5FF) : const Color(0xFFBBF7D0)),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(Icons.calculate_outlined, color: accentColor, size: 18),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Calculated: ₹${amountController.text.isEmpty ? "0.00" : amountController.text}',
+                            style: TextStyle(
+                              fontWeight: FontWeight.w700,
+                              fontSize: 13,
+                              color: isTcs ? const Color(0xFF6B21A8) : const Color(0xFF15803D),
+                            ),
+                          ),
+                        ),
+                        Text(
+                          '${percentController.text}% of ₹${baseAmountController.text.isEmpty ? "0" : baseAmountController.text}',
+                          style: const TextStyle(fontSize: 11, color: StitchColors.textSecondary),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                ],
+
+                // Charge Amount Field
+                TextField(
+                  controller: amountController,
+                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  style: const TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w700,
+                    color: Color(0xFF0F172A),
+                  ),
+                  onChanged: (_) {
+                    if (amountError != null) {
+                      setState(() => amountError = null);
+                    }
+                  },
+                  decoration: inputDecoration(
+                    isPercentMode ? 'Final Charge Amount (₹)' : 'Charge Amount (₹)',
+                    hint: '0.00',
+                  ).copyWith(
+                    errorText: amountError,
+                  ),
+                ),
+
+                // If in Fixed Mode: Show quick amount chips
+                if (!isPercentMode) ...[
+                  const SizedBox(height: 8),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: ['50', '100', '150', '200', '250', '500'].map((amt) {
+                        final isSelected = amountController.text.trim() == amt || amountController.text.trim() == '$amt.00';
+                        return Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: InkWell(
+                            onTap: () {
+                              setState(() {
+                                amountController.text = amt;
+                                amountError = null;
+                              });
+                            },
+                            borderRadius: BorderRadius.circular(16),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: isSelected ? StitchColors.primary : const Color(0xFFF1F5F9),
+                                borderRadius: BorderRadius.circular(16),
+                              ),
+                              child: Text(
+                                '₹$amt',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+                                  color: isSelected ? Colors.white : StitchColors.textPrimary,
+                                ),
+                              ),
+                            ),
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 14),
+
+                // Tax & SAC Code Row
+                Row(
+                  children: [
+                    Expanded(
+                      flex: 3,
+                      child: DropdownButtonFormField<int>(
+                        key: ValueKey('charge-gst-$gstRate'),
+                        initialValue: gstRate,
+                        isExpanded: true,
+                        decoration: inputDecoration('GST Rate'),
+                        items: const [
+                          DropdownMenuItem(value: 0, child: Text('0% (Exempt / TCS)', style: TextStyle(fontSize: 13))),
+                          DropdownMenuItem(value: 5, child: Text('5% GST', style: TextStyle(fontSize: 13))),
+                          DropdownMenuItem(value: 12, child: Text('12% GST', style: TextStyle(fontSize: 13))),
+                          DropdownMenuItem(value: 18, child: Text('18% GST', style: TextStyle(fontSize: 13))),
+                          DropdownMenuItem(value: 28, child: Text('28% GST', style: TextStyle(fontSize: 13))),
+                        ],
+                        onChanged: (v) => setState(() => gstRate = v ?? 0),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      flex: 2,
+                      child: TextField(
+                        controller: hsnController,
+                        keyboardType: TextInputType.number,
+                        inputFormatters: [
+                          FilteringTextInputFormatter.digitsOnly,
+                          LengthLimitingTextInputFormatter(8),
+                        ],
+                        decoration: inputDecoration('SAC Code', hint: '9965'),
+                      ),
+                    ),
+                  ],
+                ),
+                if (isTcs) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFFAF5FF),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: const Color(0xFFE9D5FF)),
+                    ),
+                    child: const Row(
+                      children: [
+                        Icon(Icons.info_outline_rounded, color: Color(0xFF7C3AED), size: 16),
+                        SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'TCS (Sec 206C) is treated as a statutory tax liability, strictly separate from sales income.',
+                            style: TextStyle(fontSize: 11.5, color: Color(0xFF6B21A8), fontWeight: FontWeight.w500),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 20),
+
+                // Action Buttons
+                Row(
+                  children: [
+                    Expanded(
+                      child: SizedBox(
+                        height: 48,
+                        child: OutlinedButton(
+                          onPressed: () => Navigator.of(context).pop(),
+                          style: OutlinedButton.styleFrom(
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                          ),
+                          child: const Text('Cancel', style: TextStyle(fontWeight: FontWeight.w600)),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: SizedBox(
+                        height: 48,
+                        child: FilledButton(
+                          onPressed: _submit,
+                          style: FilledButton.styleFrom(
+                            backgroundColor: accentColor,
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                          ),
+                          child: Text(
+                            isEditing ? 'Update Charge' : 'Add Charge',
+                            style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );

@@ -7,6 +7,7 @@ import '../core/dates.dart';
 import '../core/models.dart';
 import '../core/money.dart';
 import '../core/session.dart';
+import '../sync/sync_engine.dart';
 import 'app_database.dart';
 
 class Repository {
@@ -37,6 +38,25 @@ class Repository {
     });
   }
 
+  static int? _safeInt(dynamic val) {
+    if (val == null) return null;
+    if (val is int) return val;
+    if (val is num) return val.toInt();
+    final s = val.toString().trim();
+    if (s.isEmpty || s == 'null' || s == 'undefined') return null;
+    final clean = s.contains('_') ? s.split('_').last : s;
+    return int.tryParse(clean);
+  }
+
+  static double? _safeDouble(dynamic val) {
+    if (val == null) return null;
+    if (val is double) return val;
+    if (val is num) return val.toDouble();
+    final s = val.toString().trim();
+    if (s.isEmpty || s == 'null' || s == 'undefined') return null;
+    return double.tryParse(s);
+  }
+
   Future<void> _enqueueSync(int businessId, {
     required String entity,
     required int entityId,
@@ -50,11 +70,12 @@ class Repository {
       'entity_id': entityId,
       'op': op,
       'payload': payload,
-      'idempotency_key': '${session.mobile ?? 'device'}#$entity#$entityId#$op',
+      'idempotency_key': '${session.mobile ?? 'device'}#$entity#$entityId#$op#${DateTime.now().millisecondsSinceEpoch}',
       'status': 'pending',
       'attempts': 0,
       'created_at': timestampNow(),
     }, conflictAlgorithm: ConflictAlgorithm.replace);
+    SyncEngine.instance.triggerSync();
   }
 
   Future<void> _syncOpeningBalance(Database db, int businessId, {
@@ -108,19 +129,442 @@ class Repository {
     if (id == null) return;
     await db.update('businesses', business.toMap(), where: 'id = ?', whereArgs: [id]);
     await _audit(id, action: 'update', entity: 'business', entityId: id, after: business.toMap());
+    await _enqueueSync(id, entity: 'business', entityId: id, op: 'update', payload: jsonEncode(business.toMap()));
+  }
+
+  Future<int> _resolveHighestInvoiceSequence(DatabaseExecutor db, int businessId, String prefix) async {
+    final rows = await db.query('businesses',
+        columns: ['invoice_sequence'], where: 'id = ?', whereArgs: [businessId]);
+    int highest = rows.isNotEmpty ? (rows.first['invoice_sequence'] as int? ?? 0) : 0;
+
+    final pfx = prefix.trim().isEmpty ? 'INV' : prefix.trim().toUpperCase();
+    final invRows = await db.rawQuery(
+      "SELECT number FROM invoices WHERE business_id = ? AND (number LIKE ? OR number LIKE ?)",
+      [businessId, '$pfx-%', '$pfx%'],
+    );
+    for (final r in invRows) {
+      final numStr = r['number'] as String?;
+      if (numStr != null) {
+        final seq = InvoiceNumbering.extractSequence(numStr);
+        if (seq != null && seq > highest) {
+          highest = seq;
+        }
+      }
+    }
+    return highest;
   }
 
   Future<String> nextInvoiceNumber(int businessId, String prefix) async {
     final db = await _database;
     return db.transaction((txn) async {
-      final rows = await txn.query('businesses',
-          columns: ['invoice_sequence'], where: 'id = ?', whereArgs: [businessId]);
-      final current = (rows.isNotEmpty ? rows.first['invoice_sequence'] as int : 0);
-      final next = current + 1;
-      await txn.update('businesses', {'invoice_sequence': next},
+      final highest = await _resolveHighestInvoiceSequence(txn, businessId, prefix);
+      int candidateSeq = highest + 1;
+      while (true) {
+        final candidate = InvoiceNumbering.format(prefix, candidateSeq);
+        final exists = await txn.query('invoices',
+            columns: ['id'],
+            where: 'business_id = ? AND LOWER(TRIM(number)) = ?',
+            whereArgs: [businessId, candidate.trim().toLowerCase()],
+            limit: 1);
+        if (exists.isEmpty) {
+          await txn.update('businesses', {'invoice_sequence': candidateSeq},
+              where: 'id = ?', whereArgs: [businessId]);
+          return candidate;
+        }
+        candidateSeq++;
+      }
+    });
+  }
+
+  Future<String> peekNextInvoiceNumber(int businessId, String prefix) async {
+    final db = await _database;
+    final highest = await _resolveHighestInvoiceSequence(db, businessId, prefix);
+    int candidateSeq = highest + 1;
+    while (true) {
+      final candidate = InvoiceNumbering.format(prefix, candidateSeq);
+      final exists = await db.query('invoices',
+          columns: ['id'],
+          where: 'business_id = ? AND LOWER(TRIM(number)) = ?',
+          whereArgs: [businessId, candidate.trim().toLowerCase()],
+          limit: 1);
+      if (exists.isEmpty) {
+        return candidate;
+      }
+      candidateSeq++;
+    }
+  }
+
+  Future<bool> isInvoiceNumberAvailable(int businessId, String number, {int? excludeInvoiceId}) async {
+    final db = await _database;
+    final where = <String>['business_id = ?', 'LOWER(TRIM(number)) = ?'];
+    final args = <Object?>[businessId, number.trim().toLowerCase()];
+    if (excludeInvoiceId != null) {
+      where.add('id != ?');
+      args.add(excludeInvoiceId);
+    }
+    final rows = await db.query('invoices',
+        columns: ['id'],
+        where: where.join(' AND '),
+        whereArgs: args,
+        limit: 1);
+    return rows.isEmpty;
+  }
+
+  Future<int> _resolveHighestQuotationSequence(DatabaseExecutor db, int businessId, String prefix) async {
+    final rows = await db.query('businesses',
+        columns: ['quotation_sequence'], where: 'id = ?', whereArgs: [businessId]);
+    int highest = rows.isNotEmpty ? (rows.first['quotation_sequence'] as int? ?? 0) : 0;
+
+    final pfx = prefix.trim().isEmpty ? 'EST' : prefix.trim().toUpperCase();
+    final qRows = await db.rawQuery(
+      "SELECT number FROM quotations WHERE business_id = ? AND (number LIKE ? OR number LIKE ?)",
+      [businessId, '$pfx-%', '$pfx%'],
+    );
+    for (final r in qRows) {
+      final numStr = r['number'] as String?;
+      if (numStr != null) {
+        final seq = InvoiceNumbering.extractSequence(numStr);
+        if (seq != null && seq > highest) {
+          highest = seq;
+        }
+      }
+    }
+    return highest;
+  }
+
+  Future<String> nextQuotationNumber(int businessId, String prefix) async {
+    final db = await _database;
+    return db.transaction((txn) async {
+      final highest = await _resolveHighestQuotationSequence(txn, businessId, prefix);
+      int candidateSeq = highest + 1;
+      while (true) {
+        final candidate = InvoiceNumbering.format(prefix, candidateSeq);
+        final exists = await txn.query('quotations',
+            columns: ['id'],
+            where: 'business_id = ? AND LOWER(TRIM(number)) = ?',
+            whereArgs: [businessId, candidate.trim().toLowerCase()],
+            limit: 1);
+        if (exists.isEmpty) {
+          await txn.update('businesses', {'quotation_sequence': candidateSeq},
+              where: 'id = ?', whereArgs: [businessId]);
+          return candidate;
+        }
+        candidateSeq++;
+      }
+    });
+  }
+
+  Future<String> peekNextQuotationNumber(int businessId, String prefix) async {
+    final db = await _database;
+    final highest = await _resolveHighestQuotationSequence(db, businessId, prefix);
+    int candidateSeq = highest + 1;
+    while (true) {
+      final candidate = InvoiceNumbering.format(prefix, candidateSeq);
+      final exists = await db.query('quotations',
+          columns: ['id'],
+          where: 'business_id = ? AND LOWER(TRIM(number)) = ?',
+          whereArgs: [businessId, candidate.trim().toLowerCase()],
+          limit: 1);
+      if (exists.isEmpty) {
+        return candidate;
+      }
+      candidateSeq++;
+    }
+  }
+
+  Future<int> _resolveHighestPurchaseSequence(DatabaseExecutor db, int businessId, String prefix) async {
+    final rows = await db.query('businesses',
+        columns: ['purchase_sequence'], where: 'id = ?', whereArgs: [businessId]);
+    int highest = rows.isNotEmpty ? (rows.first['purchase_sequence'] as int? ?? 0) : 0;
+
+    final pfx = prefix.trim().isEmpty ? 'PUR' : prefix.trim().toUpperCase();
+    final expRows = await db.rawQuery(
+      "SELECT description FROM expenses WHERE business_id = ? AND category = 'Purchase'",
+      [businessId],
+    );
+    for (final r in expRows) {
+      final desc = r['description'] as String?;
+      if (desc != null && desc.contains(pfx)) {
+        final seq = InvoiceNumbering.extractSequence(desc);
+        if (seq != null && seq > highest) {
+          highest = seq;
+        }
+      }
+    }
+    return highest;
+  }
+
+  Future<String> nextPurchaseNumber(int businessId, String prefix) async {
+    final db = await _database;
+    return db.transaction((txn) async {
+      final highest = await _resolveHighestPurchaseSequence(txn, businessId, prefix);
+      final next = highest + 1;
+      await txn.update('businesses', {'purchase_sequence': next},
           where: 'id = ?', whereArgs: [businessId]);
       return InvoiceNumbering.format(prefix, next);
     });
+  }
+
+  Future<String> peekNextPurchaseNumber(int businessId, String prefix) async {
+    final db = await _database;
+    final highest = await _resolveHighestPurchaseSequence(db, businessId, prefix);
+    return InvoiceNumbering.format(prefix, highest + 1);
+  }
+
+  Future<int> _resolveHighestSalesOrderSequence(DatabaseExecutor db, int businessId, String prefix) async {
+    int highest = 0;
+    final pfx = prefix.trim().isEmpty ? 'SO' : prefix.trim().toUpperCase();
+    final rows = await db.rawQuery(
+      "SELECT number FROM sales_orders WHERE business_id = ? AND (number LIKE ? OR number LIKE ?)",
+      [businessId, '$pfx-%', '$pfx%'],
+    );
+    for (final r in rows) {
+      final numStr = r['number'] as String?;
+      if (numStr != null) {
+        final seq = InvoiceNumbering.extractSequence(numStr);
+        if (seq != null && seq > highest) {
+          highest = seq;
+        }
+      }
+    }
+    return highest;
+  }
+
+  Future<String> nextSalesOrderNumber(int businessId, [String prefix = 'SO']) async {
+    final db = await _database;
+    final highest = await _resolveHighestSalesOrderSequence(db, businessId, prefix);
+    int candidateSeq = highest + 1;
+    while (true) {
+      final candidate = InvoiceNumbering.format(prefix, candidateSeq);
+      final exists = await db.query('sales_orders',
+          columns: ['id'],
+          where: 'business_id = ? AND LOWER(TRIM(number)) = ?',
+          whereArgs: [businessId, candidate.trim().toLowerCase()],
+          limit: 1);
+      if (exists.isEmpty) {
+        return candidate;
+      }
+      candidateSeq++;
+    }
+  }
+
+  Future<String> peekNextSalesOrderNumber(int businessId, [String prefix = 'SO']) async {
+    final db = await _database;
+    final highest = await _resolveHighestSalesOrderSequence(db, businessId, prefix);
+    int candidateSeq = highest + 1;
+    while (true) {
+      final candidate = InvoiceNumbering.format(prefix, candidateSeq);
+      final exists = await db.query('sales_orders',
+          columns: ['id'],
+          where: 'business_id = ? AND LOWER(TRIM(number)) = ?',
+          whereArgs: [businessId, candidate.trim().toLowerCase()],
+          limit: 1);
+      if (exists.isEmpty) {
+        return candidate;
+      }
+      candidateSeq++;
+    }
+  }
+
+  Future<int> _resolveHighestPurchaseOrderSequence(DatabaseExecutor db, int businessId, String prefix) async {
+    int highest = 0;
+    final pfx = prefix.trim().isEmpty ? 'PO' : prefix.trim().toUpperCase();
+    final rows = await db.rawQuery(
+      "SELECT number FROM purchase_orders WHERE business_id = ? AND (number LIKE ? OR number LIKE ?)",
+      [businessId, '$pfx-%', '$pfx%'],
+    );
+    for (final r in rows) {
+      final numStr = r['number'] as String?;
+      if (numStr != null) {
+        final seq = InvoiceNumbering.extractSequence(numStr);
+        if (seq != null && seq > highest) {
+          highest = seq;
+        }
+      }
+    }
+    return highest;
+  }
+
+  Future<String> nextPurchaseOrderNumber(int businessId, [String prefix = 'PO']) async {
+    final db = await _database;
+    final highest = await _resolveHighestPurchaseOrderSequence(db, businessId, prefix);
+    int candidateSeq = highest + 1;
+    while (true) {
+      final candidate = InvoiceNumbering.format(prefix, candidateSeq);
+      final exists = await db.query('purchase_orders',
+          columns: ['id'],
+          where: 'business_id = ? AND LOWER(TRIM(number)) = ?',
+          whereArgs: [businessId, candidate.trim().toLowerCase()],
+          limit: 1);
+      if (exists.isEmpty) {
+        return candidate;
+      }
+      candidateSeq++;
+    }
+  }
+
+  Future<String> peekNextPurchaseOrderNumber(int businessId, [String prefix = 'PO']) async {
+    final db = await _database;
+    final highest = await _resolveHighestPurchaseOrderSequence(db, businessId, prefix);
+    int candidateSeq = highest + 1;
+    while (true) {
+      final candidate = InvoiceNumbering.format(prefix, candidateSeq);
+      final exists = await db.query('purchase_orders',
+          columns: ['id'],
+          where: 'business_id = ? AND LOWER(TRIM(number)) = ?',
+          whereArgs: [businessId, candidate.trim().toLowerCase()],
+          limit: 1);
+      if (exists.isEmpty) {
+        return candidate;
+      }
+      candidateSeq++;
+    }
+  }
+
+  Future<int> _resolveHighestChallanSequence(DatabaseExecutor db, int businessId, String prefix) async {
+    int highest = 0;
+    final pfx = prefix.trim().isEmpty ? 'DC' : prefix.trim().toUpperCase();
+    final rows = await db.rawQuery(
+      "SELECT number FROM delivery_challans WHERE business_id = ? AND (number LIKE ? OR number LIKE ?)",
+      [businessId, '$pfx-%', '$pfx%'],
+    );
+    for (final r in rows) {
+      final numStr = r['number'] as String?;
+      if (numStr != null) {
+        final seq = InvoiceNumbering.extractSequence(numStr);
+        if (seq != null && seq > highest) {
+          highest = seq;
+        }
+      }
+    }
+    return highest;
+  }
+
+  Future<String> nextChallanNumber(int businessId, [String prefix = 'DC']) async {
+    final db = await _database;
+    final highest = await _resolveHighestChallanSequence(db, businessId, prefix);
+    int candidateSeq = highest + 1;
+    while (true) {
+      final candidate = InvoiceNumbering.format(prefix, candidateSeq);
+      final exists = await db.query('delivery_challans',
+          columns: ['id'],
+          where: 'business_id = ? AND LOWER(TRIM(number)) = ?',
+          whereArgs: [businessId, candidate.trim().toLowerCase()],
+          limit: 1);
+      if (exists.isEmpty) {
+        return candidate;
+      }
+      candidateSeq++;
+    }
+  }
+
+  Future<String> peekNextChallanNumber(int businessId, [String prefix = 'DC']) async {
+    final db = await _database;
+    final highest = await _resolveHighestChallanSequence(db, businessId, prefix);
+    int candidateSeq = highest + 1;
+    while (true) {
+      final candidate = InvoiceNumbering.format(prefix, candidateSeq);
+      final exists = await db.query('delivery_challans',
+          columns: ['id'],
+          where: 'business_id = ? AND LOWER(TRIM(number)) = ?',
+          whereArgs: [businessId, candidate.trim().toLowerCase()],
+          limit: 1);
+      if (exists.isEmpty) {
+        return candidate;
+      }
+      candidateSeq++;
+    }
+  }
+
+  Future<int> _resolveHighestReturnSequence(DatabaseExecutor db, int businessId, String prefix) async {
+    int highest = 0;
+    final pfx = prefix.trim().isEmpty ? 'RET' : prefix.trim().toUpperCase();
+    final rows = await db.rawQuery(
+      "SELECT number FROM returns WHERE business_id = ? AND (number LIKE ? OR number LIKE ?)",
+      [businessId, '$pfx-%', '$pfx%'],
+    );
+    for (final r in rows) {
+      final numStr = r['number'] as String?;
+      if (numStr != null) {
+        final seq = InvoiceNumbering.extractSequence(numStr);
+        if (seq != null && seq > highest) {
+          highest = seq;
+        }
+      }
+    }
+    return highest;
+  }
+
+  Future<String> nextCreditNoteNumber(int businessId, [String prefix = 'CN']) async {
+    final db = await _database;
+    final highest = await _resolveHighestReturnSequence(db, businessId, prefix);
+    int candidateSeq = highest + 1;
+    while (true) {
+      final candidate = InvoiceNumbering.format(prefix, candidateSeq);
+      final exists = await db.query('returns',
+          columns: ['id'],
+          where: 'business_id = ? AND LOWER(TRIM(number)) = ?',
+          whereArgs: [businessId, candidate.trim().toLowerCase()],
+          limit: 1);
+      if (exists.isEmpty) {
+        return candidate;
+      }
+      candidateSeq++;
+    }
+  }
+
+  Future<String> peekNextCreditNoteNumber(int businessId, [String prefix = 'CN']) async {
+    final db = await _database;
+    final highest = await _resolveHighestReturnSequence(db, businessId, prefix);
+    int candidateSeq = highest + 1;
+    while (true) {
+      final candidate = InvoiceNumbering.format(prefix, candidateSeq);
+      final exists = await db.query('returns',
+          columns: ['id'],
+          where: 'business_id = ? AND LOWER(TRIM(number)) = ?',
+          whereArgs: [businessId, candidate.trim().toLowerCase()],
+          limit: 1);
+      if (exists.isEmpty) {
+        return candidate;
+      }
+      candidateSeq++;
+    }
+  }
+
+  Future<String> nextDebitNoteNumber(int businessId, [String prefix = 'DN']) async {
+    final db = await _database;
+    final highest = await _resolveHighestReturnSequence(db, businessId, prefix);
+    int candidateSeq = highest + 1;
+    while (true) {
+      final candidate = InvoiceNumbering.format(prefix, candidateSeq);
+      final exists = await db.query('returns',
+          columns: ['id'],
+          where: 'business_id = ? AND LOWER(TRIM(number)) = ?',
+          whereArgs: [businessId, candidate.trim().toLowerCase()],
+          limit: 1);
+      if (exists.isEmpty) {
+        return candidate;
+      }
+      candidateSeq++;
+    }
+  }
+
+  Future<String> peekNextDebitNoteNumber(int businessId, [String prefix = 'DN']) async {
+    final db = await _database;
+    final highest = await _resolveHighestReturnSequence(db, businessId, prefix);
+    int candidateSeq = highest + 1;
+    while (true) {
+      final candidate = InvoiceNumbering.format(prefix, candidateSeq);
+      final exists = await db.query('returns',
+          columns: ['id'],
+          where: 'business_id = ? AND LOWER(TRIM(number)) = ?',
+          whereArgs: [businessId, candidate.trim().toLowerCase()],
+          limit: 1);
+      if (exists.isEmpty) {
+        return candidate;
+      }
+      candidateSeq++;
+    }
   }
 
   Future<int> upsertCustomer(Customer customer, {int? businessIdOverride}) async {
@@ -305,14 +749,14 @@ class Repository {
       return id;
     }
     final before = await db.query('products', where: 'id = ?', whereArgs: [product.id]);
-    final beforeStock = before.isNotEmpty ? (before.first['stock'] as int? ?? 0) : 0;
+    final beforeStock = before.isNotEmpty ? ((before.first['stock'] as num?)?.toInt() ?? 0) : 0;
     await db.update('products', map, where: 'id = ?', whereArgs: [product.id]);
     if (product.stock != beforeStock) {
       await db.insert('stock_moves', {
         'business_id': businessId,
         'product_id': product.id,
-        'change_qty': product.stock - beforeStock,
-        'qty_after': product.stock,
+        'change_qty': (product.stock - beforeStock).toDouble(),
+        'qty_after': product.stock.toDouble(),
         'move_type': 'adjustment',
         'date': todayIso(),
       });
@@ -347,27 +791,131 @@ class Repository {
   }
 
   Future<void> adjustStock(Product product, double change, String moveType,
-      {String? refType, int? refId}) async {
+      {String? refType,
+      int? refId,
+      String? reason,
+      int? newPurchasePrice,
+      int? newSalePrice,
+      String? newExpiryDate}) async {
     final db = await _database;
     final businessId = session.businessId;
     if (businessId == null) return;
-    final newQty = product.stock + change;
+    final newQty = (product.stock + change);
+
+    final updates = <String, Object?>{'stock': newQty};
+
+    if (newSalePrice != null && newSalePrice > 0) {
+      updates['sale_price'] = newSalePrice;
+      product.salePrice = newSalePrice;
+    }
+
+    if (newPurchasePrice != null && newPurchasePrice > 0) {
+      updates['purchase_price'] = newPurchasePrice;
+      product.purchasePrice = newPurchasePrice;
+
+      if (change > 0) {
+        final oldStock = product.stock > 0 ? product.stock : 0;
+        final oldCost = oldStock *
+            (product.costAverage > 0
+                ? product.costAverage
+                : product.purchasePrice);
+        final addedCost = (change * newPurchasePrice).round();
+        final totalQty = oldStock + change;
+        if (totalQty > 0) {
+          final newAvg = ((oldCost + addedCost) / totalQty).round();
+          updates['cost_average'] = newAvg;
+          product.costAverage = newAvg;
+        }
+      }
+    }
+
+    if (newExpiryDate != null && newExpiryDate.trim().isNotEmpty) {
+      final exp = newExpiryDate.trim();
+      updates['expiry_date'] = exp;
+      product.expiryDate = exp;
+      try {
+        await db.insert('batches', {
+          'business_id': businessId,
+          'product_id': product.id,
+          'batch_number':
+              'ADJ-${DateTime.now().millisecondsSinceEpoch % 1000000}',
+          'expiry_date': exp,
+          'quantity':
+              change > 0 ? change : (newQty > 0 ? newQty.toDouble() : 0.0),
+          'purchase_price': newPurchasePrice ?? product.purchasePrice,
+          'sale_price': newSalePrice ?? product.salePrice,
+        });
+      } catch (_) {}
+    }
+
     final success = await db.update(
       'products',
-      {'stock': newQty},
-      where: 'id = ?', whereArgs: [product.id],
+      updates,
+      where: 'id = ?',
+      whereArgs: [product.id],
     );
     if (success == 0) return;
+    final effectiveMoveType = (reason != null && reason.trim().isNotEmpty)
+        ? '$moveType: ${reason.trim()}'
+        : moveType;
     await db.insert('stock_moves', {
       'business_id': businessId,
       'product_id': product.id,
       'change_qty': change,
-      'qty_after': newQty,
-      'move_type': moveType,
+      'qty_after': newQty.toDouble(),
+      'move_type': effectiveMoveType,
       'ref_type': refType,
       'ref_id': refId,
       'date': todayIso(),
     });
+    product.stock = newQty.round();
+    if (product.id != null) {
+      await _enqueueSync(
+        businessId,
+        entity: 'product',
+        entityId: product.id!,
+        op: 'upsert',
+        payload: jsonEncode(updates),
+      );
+    }
+  }
+
+  Future<void> updateProductPricesAndExpiry(
+    int businessId,
+    int productId, {
+    int? salePrice,
+    int? purchasePrice,
+    String? expiryDate,
+    String? batchNumber,
+  }) async {
+    final db = await _database;
+    final updates = <String, Object?>{};
+    if (salePrice != null && salePrice > 0) updates['sale_price'] = salePrice;
+    if (purchasePrice != null && purchasePrice > 0) updates['purchase_price'] = purchasePrice;
+    if (expiryDate != null && expiryDate.trim().isNotEmpty) {
+      final exp = expiryDate.trim();
+      updates['expiry_date'] = exp;
+      try {
+        await db.insert('batches', {
+          'business_id': businessId,
+          'product_id': productId,
+          'batch_number': (batchNumber != null && batchNumber.trim().isNotEmpty)
+              ? batchNumber.trim()
+              : 'RESTOCK-${DateTime.now().millisecondsSinceEpoch % 1000000}',
+          'expiry_date': exp,
+          'purchase_price': purchasePrice ?? 0,
+          'sale_price': salePrice ?? 0,
+        });
+      } catch (_) {}
+    }
+    if (updates.isNotEmpty) {
+      await db.update('products', updates,
+          where: 'id = ? AND business_id = ?', whereArgs: [productId, businessId]);
+      await _audit(businessId,
+          action: 'update_price_expiry', entity: 'product', entityId: productId, after: updates);
+      await _enqueueSync(businessId,
+          entity: 'product', entityId: productId, op: 'upsert', payload: jsonEncode(updates));
+    }
   }
 
   Future<int> finalizeSale({
@@ -375,6 +923,9 @@ class Repository {
     required String number,
     required int? customerId,
     required String customerName,
+    String? billingAddress,
+    String? customerPhone,
+    String? customerGstin,
     required String date,
     String? dueDate,
     required String gstType,
@@ -383,23 +934,89 @@ class Repository {
     String? paymentMode,
     String? notes,
     required int amountPaid,
+    String? shipToName,
+    String? shipToAddress,
+    String? shipToState,
+    String? shipToPincode,
+    String? placeOfSupply,
+    String? poNumber,
+    String? poDate,
+    String? vehicleNumber,
+    String? ewayBillNumber,
+    String? lrRrNumber,
+    bool reverseCharge = false,
+    String? customFieldsJson,
+    List<InvoiceCharge> charges = const [],
   }) async {
     final db = await _database;
+    String finalNumber = number;
     final invoiceId = await db.transaction<int>((txn) async {
       final total = quote.total.paise;
       final status = resolveInvoiceStatus(total: total, amountPaid: amountPaid);
+
+      // Verify number availability; if taken, automatically resolve to next sequence candidate
+      final exists = await txn.query(
+        'invoices',
+        columns: ['id'],
+        where: 'business_id = ? AND LOWER(TRIM(number)) = ?',
+        whereArgs: [businessId, number.trim().toLowerCase()],
+        limit: 1,
+      );
+      if (exists.isNotEmpty) {
+        final bizRows = await txn.query('businesses',
+            columns: ['invoice_prefix'], where: 'id = ?', whereArgs: [businessId], limit: 1);
+        final pfx = bizRows.isNotEmpty ? (bizRows.first['invoice_prefix'] as String? ?? 'INV') : 'INV';
+        final highest = await _resolveHighestInvoiceSequence(txn, businessId, pfx);
+        int cand = highest + 1;
+        while (true) {
+          final testNum = InvoiceNumbering.format(pfx, cand);
+          final clash = await txn.query(
+            'invoices',
+            columns: ['id'],
+            where: 'business_id = ? AND LOWER(TRIM(number)) = ?',
+            whereArgs: [businessId, testNum.trim().toLowerCase()],
+            limit: 1,
+          );
+          if (clash.isEmpty) {
+            finalNumber = testNum;
+            break;
+          }
+          cand++;
+        }
+      }
+
+      Map<String, dynamic> cfMap = {};
+      try {
+        if (customFieldsJson != null && customFieldsJson.isNotEmpty) {
+          final decoded = jsonDecode(customFieldsJson);
+          if (decoded is Map<String, dynamic>) cfMap = Map<String, dynamic>.from(decoded);
+        }
+      } catch (_) {}
+      if (billingAddress != null && billingAddress.isNotEmpty) {
+        cfMap['billing_address'] = billingAddress;
+      }
+      if (customerPhone != null && customerPhone.isNotEmpty) {
+        cfMap['customer_phone'] = customerPhone;
+      }
+      if (customerGstin != null && customerGstin.isNotEmpty) {
+        cfMap['customer_gstin'] = customerGstin;
+      }
+
       final invoiceId = await txn.insert('invoices', {
         'business_id': businessId,
-        'number': number,
+        'number': finalNumber,
         'customer_id': customerId,
         'customer_name': customerName,
+        'billing_address': billingAddress,
+        'customer_phone': customerPhone,
+        'customer_gstin': customerGstin,
         'date': date,
         'due_date': dueDate,
         'gst_type': gstType,
         'subtotal': quote.subtotal.paise,
         'discount': quote.itemDiscount.paise + quote.invoiceDiscount.paise,
         'discount_type': quote.lines.any((l) => l.discount.paise > 0) ? 'item' : null,
-        'taxable': quote.taxable.paise,
+        'taxable': quote.taxable.paise > 0 ? quote.taxable.paise : total,
         'cgst': quote.cgst.paise,
         'sgst': quote.sgst.paise,
         'igst': quote.igst.paise,
@@ -410,7 +1027,32 @@ class Repository {
         'payment_mode': paymentMode,
         'status': status,
         'notes': notes,
+        'ship_to_name': shipToName,
+        'ship_to_address': shipToAddress,
+        'ship_to_state': shipToState,
+        'ship_to_pincode': shipToPincode,
+        'place_of_supply': placeOfSupply,
+        'po_number': poNumber,
+        'po_date': poDate,
+        'vehicle_number': vehicleNumber,
+        'eway_bill_number': ewayBillNumber,
+        'lr_rr_number': lrRrNumber,
+        'reverse_charge': reverseCharge ? 1 : 0,
+        'custom_fields_json': jsonEncode(cfMap),
+        'charges_json': jsonEncode(charges.map((c) => c.toMap()).toList()),
       });
+
+      // Automatically advance invoice_sequence in businesses table
+      final seq = InvoiceNumbering.extractSequence(finalNumber);
+      if (seq != null) {
+        final currentSeqRows = await txn.query('businesses',
+            columns: ['invoice_sequence'], where: 'id = ?', whereArgs: [businessId]);
+        final curSeq = currentSeqRows.isNotEmpty ? (currentSeqRows.first['invoice_sequence'] as int? ?? 0) : 0;
+        if (seq > curSeq) {
+          await txn.update('businesses', {'invoice_sequence': seq},
+              where: 'id = ?', whereArgs: [businessId]);
+        }
+      }
 
       for (final line in lines) {
         await txn.insert('invoice_items', {
@@ -425,12 +1067,13 @@ class Repository {
           'discount_percent': line.discountPercent,
           'taxable': line.taxable,
           'tax': line.tax,
+          'unit': line.unit,
         });
       }
 
       final bizRows = await txn.query('businesses',
           columns: ['allow_negative_stock'], where: 'id = ?', whereArgs: [businessId], limit: 1);
-      final allowNegative = (bizRows.isEmpty ? 0 : (bizRows.first['allow_negative_stock'] as int? ?? 0)) == 1;
+      final allowNegative = (bizRows.isEmpty ? 1 : (bizRows.first['allow_negative_stock'] as int? ?? 1)) == 1;
       for (var i = 0; i < lines.length; i++) {
         final line = lines[i];
         if (line.productId == null) continue;
@@ -439,7 +1082,7 @@ class Repository {
         if (line.serialNumber != null) {
           final sRows = await txn.query('serial_numbers', where: 'serial_number = ? AND status = ?', whereArgs: [line.serialNumber, 'Available'], limit: 1);
           if (sRows.isEmpty) throw StateError('Serial Number ${line.serialNumber} not available');
-          await txn.update('serial_numbers', {'status': 'Sold', 'sale_ref': number}, where: 'serial_number = ?', whereArgs: [line.serialNumber]);
+          await txn.update('serial_numbers', {'status': 'Sold', 'sale_ref': finalNumber}, where: 'serial_number = ?', whereArgs: [line.serialNumber]);
         }
 
         // Batch Validation (Simple check for expiry)
@@ -484,8 +1127,10 @@ class Repository {
           'date': date,
         });
 
-        final cost = (product.first['cost_average'] as int? ?? 0);
-        final cogs = Money(cost).multiply(line.quantity).paise;
+        final costAvg = (product.first['cost_average'] as int? ?? 0);
+        final purchasePrice = (product.first['purchase_price'] as int? ?? 0);
+        final cost = costAvg > 0 ? costAvg : (purchasePrice > 0 ? purchasePrice : 0);
+        final cogs = Money(cost).multiply(qtyToDeduct).paise;
         await txn.insert('ledger', {
           'business_id': businessId,
           'date': date,
@@ -498,12 +1143,375 @@ class Repository {
         });
       }
 
+      final effectiveTaxable = quote.taxable.paise > 0 ? quote.taxable.paise : total;
       await txn.insert('ledger', {
         'business_id': businessId,
         'date': date,
         'account': 'income:sales',
         'debit': 0,
-        'credit': quote.taxable.paise,
+        'credit': effectiveTaxable,
+        'ref_type': 'invoice',
+        'ref_id': invoiceId,
+        'note': 'Sales $finalNumber',
+      });
+      final taxAmount = quote.cgst.paise + quote.sgst.paise + quote.igst.paise;
+      if (taxAmount > 0) {
+        await txn.insert('ledger', {
+          'business_id': businessId,
+          'date': date,
+          'account': 'gst:output',
+          'debit': 0,
+          'credit': taxAmount,
+          'ref_type': 'invoice',
+          'ref_id': invoiceId,
+          'note': 'GST output $finalNumber',
+        });
+      }
+      final tcsPaise = quote.tcsTotal.paise;
+      if (tcsPaise > 0) {
+        await txn.insert('ledger', {
+          'business_id': businessId,
+          'date': date,
+          'account': 'tax:tcs',
+          'debit': 0,
+          'credit': tcsPaise,
+          'ref_type': 'invoice',
+          'ref_id': invoiceId,
+          'note': 'TCS Tax Liability $finalNumber',
+        });
+      }
+      final chargesPaise = quote.chargesSubtotal.paise;
+      if (chargesPaise > 0) {
+        await txn.insert('ledger', {
+          'business_id': businessId,
+          'date': date,
+          'account': 'income:charges',
+          'debit': 0,
+          'credit': chargesPaise,
+          'ref_type': 'invoice',
+          'ref_id': invoiceId,
+          'note': 'Additional Charges $finalNumber',
+        });
+      }
+      await txn.insert('ledger', {
+        'business_id': businessId,
+        'date': date,
+        'account': 'customer:${customerId ?? 0}',
+        'debit': total,
+        'credit': 0,
+        'ref_type': 'invoice',
+        'ref_id': invoiceId,
+        'note': '$customerName — $finalNumber',
+      });
+      if (amountPaid > 0) {
+        final paymentId = await txn.insert('payments', {
+          'business_id': businessId,
+          'party_type': 'customer',
+          'party_id': customerId,
+          'party_name': customerName,
+          'invoice_id': invoiceId,
+          'invoice_number': finalNumber,
+          'amount': amountPaid,
+          'mode': paymentMode ?? 'Cash',
+          'date': date,
+          'type': 'in',
+          'reference': 'initial_sale',
+        });
+        await txn.insert('ledger', {
+          'business_id': businessId,
+          'date': date,
+          'account': paymentMode == 'Cash' ? 'cash' : 'bank',
+          'debit': amountPaid,
+          'credit': 0,
+          'ref_type': 'payment',
+          'ref_id': paymentId,
+          'note': 'Payment in $finalNumber',
+        });
+        await txn.insert('ledger', {
+          'business_id': businessId,
+          'date': date,
+          'account': 'customer:${customerId ?? 0}',
+          'debit': 0,
+          'credit': amountPaid,
+          'ref_type': 'payment',
+          'ref_id': paymentId,
+          'note': 'Receipt $finalNumber',
+        });
+      }
+      return invoiceId;
+    });
+    await _audit(businessId,
+        action: 'create', entity: 'invoice', entityId: invoiceId, after: {'number': finalNumber, 'total': quote.total.paise});
+    final invoicePayload = {
+      'id': invoiceId,
+      'businessId': businessId.toString(),
+      'number': finalNumber,
+      'customerId': customerId?.toString(),
+      'customerName': customerName,
+      'date': date,
+      'dueDate': dueDate,
+      'gstType': gstType,
+      'subtotal': quote.subtotal.paise,
+      'discount': quote.itemDiscount.paise + quote.invoiceDiscount.paise,
+      'taxable': quote.taxable.paise,
+      'cgst': quote.cgst.paise,
+      'sgst': quote.sgst.paise,
+      'igst': quote.igst.paise,
+      'roundOff': quote.roundOff.paise,
+      'total': quote.total.paise,
+      'amountPaid': amountPaid,
+      'paymentMode': paymentMode,
+      'status': resolveInvoiceStatus(total: quote.total.paise, amountPaid: amountPaid),
+      'notes': notes,
+      'items': lines.map((l) => {
+        'productId': l.productId?.toString(),
+        'name': l.name,
+        'hsn': l.hsn,
+        'quantity': l.quantity,
+        'price': l.price,
+        'discount': l.discount,
+        'gstRate': l.gstRate,
+        'taxable': l.taxable,
+        'tax': l.tax,
+      }).toList(),
+      'updatedAt': DateTime.now().toIso8601String(),
+    };
+    await _enqueueSync(businessId, entity: 'invoice', entityId: invoiceId, op: 'create', payload: jsonEncode(invoicePayload));
+    return invoiceId;
+  }
+
+  Future<void> updateSale({
+    required int businessId,
+    required int invoiceId,
+    required String number,
+    required int? customerId,
+    required String customerName,
+    String? billingAddress,
+    String? customerPhone,
+    String? customerGstin,
+    required String date,
+    String? dueDate,
+    required String gstType,
+    required QuoteResult quote,
+    required List<InvoiceLine> lines,
+    String? paymentMode,
+    String? notes,
+    required int amountPaid,
+    String? shipToName,
+    String? shipToAddress,
+    String? shipToState,
+    String? shipToPincode,
+    String? placeOfSupply,
+    String? poNumber,
+    String? poDate,
+    String? vehicleNumber,
+    String? ewayBillNumber,
+    String? lrRrNumber,
+    bool reverseCharge = false,
+    String? customFieldsJson,
+    List<InvoiceCharge> charges = const [],
+  }) async {
+    final db = await _database;
+    Map<String, Object?>? beforeAudit;
+    await db.transaction<void>((txn) async {
+      // 1. Verify existence of invoice
+      final existingRows = await txn.query('invoices',
+          where: 'business_id = ? AND id = ?',
+          whereArgs: [businessId, invoiceId],
+          limit: 1);
+      if (existingRows.isEmpty) {
+        throw StateError('Invoice $invoiceId not found');
+      }
+      final oldInv = existingRows.first;
+      final oldItems = await txn.query('invoice_items',
+          where: 'invoice_id = ?', whereArgs: [invoiceId]);
+      beforeAudit = {
+        'id': invoiceId,
+        'number': oldInv['number'],
+        'customer_name': oldInv['customer_name'],
+        'customer_id': oldInv['customer_id'],
+        'total': oldInv['total'],
+        'subtotal': oldInv['subtotal'],
+        'taxable': oldInv['taxable'],
+        'status': oldInv['status'],
+        'items_count': oldItems.length,
+      };
+
+      // Check number availability if changed
+      final oldNumber = existingRows.first['number'] as String;
+      if (number.trim().toLowerCase() != oldNumber.trim().toLowerCase()) {
+        final clashRows = await txn.query('invoices',
+            columns: ['id'],
+            where: 'business_id = ? AND LOWER(TRIM(number)) = ? AND id != ?',
+            whereArgs: [businessId, number.trim().toLowerCase(), invoiceId],
+            limit: 1);
+        if (clashRows.isNotEmpty) {
+          throw StateError('Invoice number $number is already taken');
+        }
+      }
+
+      // 2. Revert previous inventory deductions from stock moves
+      final oldMoves = await txn.query('stock_moves',
+          where: 'ref_type = ? AND ref_id = ?', whereArgs: ['invoice', invoiceId]);
+      for (final m in oldMoves) {
+        final prodId = m['product_id'] as int?;
+        final changeQty = (m['change_qty'] as num?)?.toDouble() ?? 0.0;
+        if (prodId != null && changeQty < 0) {
+          final qtyToRestore = -changeQty;
+          final pRows = await txn.query('products',
+              where: 'id = ?', whereArgs: [prodId], limit: 1);
+          if (pRows.isNotEmpty) {
+            final curStock = (pRows.first['stock'] as num?)?.toDouble() ?? 0.0;
+            await txn.update('products', {'stock': curStock + qtyToRestore},
+                where: 'id = ?', whereArgs: [prodId]);
+          }
+        }
+      }
+
+      // Revert old serials marked Sold under the old invoice number
+      await txn.update('serial_numbers', {'status': 'Available', 'sale_ref': null},
+          where: 'sale_ref = ?', whereArgs: [oldNumber]);
+
+      // Delete old stock moves for this invoice
+      await txn.delete('stock_moves',
+          where: 'ref_type = ? AND ref_id = ?', whereArgs: ['invoice', invoiceId]);
+
+      // 3. Revert old ledger entries for this invoice
+      await txn.delete('ledger',
+          where: 'ref_type = ? AND ref_id = ?', whereArgs: ['invoice', invoiceId]);
+
+      // 4. Remove previous linked payment records and payment ledger entries
+      final linkedPayments = await txn.query('payments',
+          where: 'invoice_id = ? AND type = ?', whereArgs: [invoiceId, 'in']);
+      for (final p in linkedPayments) {
+        final pId = p['id'] as int;
+        await txn.delete('ledger',
+            where: 'ref_type = ? AND ref_id = ?', whereArgs: ['payment', pId]);
+        await txn.delete('payments', where: 'id = ?', whereArgs: [pId]);
+      }
+
+      // 5. Delete old invoice items
+      await txn.delete('invoice_items',
+          where: 'invoice_id = ?', whereArgs: [invoiceId]);
+
+      // 6. Insert updated invoice items
+      for (final line in lines) {
+        await txn.insert('invoice_items', {
+          'invoice_id': invoiceId,
+          'product_id': line.productId,
+          'name': line.name,
+          'hsn': line.hsn,
+          'gst_rate': line.gstRate,
+          'quantity': line.quantity,
+          'price': line.price,
+          'discount': line.discount,
+          'discount_percent': line.discountPercent,
+          'taxable': line.taxable,
+          'tax': line.tax,
+          'unit': line.unit,
+        });
+      }
+
+      // 7. Apply new stock deductions, serials, batches and COGS
+      final bizRows = await txn.query('businesses',
+          columns: ['allow_negative_stock'],
+          where: 'id = ?',
+          whereArgs: [businessId],
+          limit: 1);
+      final allowNegative = (bizRows.isEmpty
+              ? 1
+              : (bizRows.first['allow_negative_stock'] as int? ?? 1)) ==
+          1;
+
+      for (var i = 0; i < lines.length; i++) {
+        final line = lines[i];
+        if (line.productId == null) continue;
+
+        // Serial validation
+        if (line.serialNumber != null) {
+          final sRows = await txn.query('serial_numbers',
+              where: 'serial_number = ? AND status = ?',
+              whereArgs: [line.serialNumber, 'Available'],
+              limit: 1);
+          if (sRows.isEmpty) {
+            throw StateError('Serial Number ${line.serialNumber} not available');
+          }
+          await txn.update('serial_numbers', {'status': 'Sold', 'sale_ref': number},
+              where: 'serial_number = ?', whereArgs: [line.serialNumber]);
+        }
+
+        // Batch validation
+        if (line.batchNumber != null) {
+          final bRows = await txn.query('batches',
+              where: 'batch_number = ? AND product_id = ?',
+              whereArgs: [line.batchNumber, line.productId],
+              limit: 1);
+          if (bRows.isNotEmpty) {
+            final expiry = bRows.first['expiry_date'] as String?;
+            if (expiry != null && DateTime.parse(expiry).isBefore(DateTime.now())) {
+              throw StateError('Batch ${line.batchNumber} has expired');
+            }
+          }
+        }
+
+        final product = await txn.query('products',
+            where: 'id = ?', whereArgs: [line.productId], limit: 1);
+        if (product.isEmpty) continue;
+
+        double qtyToDeduct = line.quantity;
+        final convRows = await txn.query('unit_conversions',
+            where: 'product_id = ? AND from_unit = ?',
+            whereArgs: [line.productId, line.unit ?? ''],
+            limit: 1);
+        if (convRows.isNotEmpty) {
+          final multiplier = (convRows.first['multiplier'] as num).toDouble();
+          qtyToDeduct = line.quantity * multiplier;
+        }
+
+        final current = (product.first['stock'] as num?)?.toDouble() ?? 0;
+        final next = current - qtyToDeduct;
+        if (!allowNegative && next < 0) {
+          throw StateError(
+              'Not enough stock for ${line.name} — only ${_qty(current)} in stock');
+        }
+        await txn.update('products', {'stock': next},
+            where: 'id = ?', whereArgs: [line.productId]);
+        await txn.insert('stock_moves', {
+          'business_id': businessId,
+          'product_id': line.productId,
+          'change_qty': -qtyToDeduct,
+          'qty_after': next,
+          'move_type': 'sale',
+          'ref_type': 'invoice',
+          'ref_id': invoiceId,
+          'date': date,
+        });
+
+        final costAvg = (product.first['cost_average'] as int? ?? 0);
+        final purchasePrice = (product.first['purchase_price'] as int? ?? 0);
+        final cost = costAvg > 0 ? costAvg : (purchasePrice > 0 ? purchasePrice : 0);
+        final cogs = Money(cost).multiply(qtyToDeduct).paise;
+        await txn.insert('ledger', {
+          'business_id': businessId,
+          'date': date,
+          'account': 'cogs',
+          'debit': cogs,
+          'credit': 0,
+          'ref_type': 'invoice',
+          'ref_id': invoiceId,
+          'note': 'COGS ${line.name} x${_qty(line.quantity)}',
+        });
+      }
+
+      // 8. Insert updated ledger entries for invoice
+      final total = quote.total.paise;
+      final effectiveTaxable = quote.taxable.paise > 0 ? quote.taxable.paise : total;
+      await txn.insert('ledger', {
+        'business_id': businessId,
+        'date': date,
+        'account': 'income:sales',
+        'debit': 0,
+        'credit': effectiveTaxable,
         'ref_type': 'invoice',
         'ref_id': invoiceId,
         'note': 'Sales $number',
@@ -521,6 +1529,32 @@ class Repository {
           'note': 'GST output $number',
         });
       }
+      final tcsPaise = quote.tcsTotal.paise;
+      if (tcsPaise > 0) {
+        await txn.insert('ledger', {
+          'business_id': businessId,
+          'date': date,
+          'account': 'tax:tcs',
+          'debit': 0,
+          'credit': tcsPaise,
+          'ref_type': 'invoice',
+          'ref_id': invoiceId,
+          'note': 'TCS Tax Liability $number',
+        });
+      }
+      final chargesPaise = quote.chargesSubtotal.paise;
+      if (chargesPaise > 0) {
+        await txn.insert('ledger', {
+          'business_id': businessId,
+          'date': date,
+          'account': 'income:charges',
+          'debit': 0,
+          'credit': chargesPaise,
+          'ref_type': 'invoice',
+          'ref_id': invoiceId,
+          'note': 'Additional Charges $number',
+        });
+      }
       await txn.insert('ledger', {
         'business_id': businessId,
         'date': date,
@@ -531,6 +1565,8 @@ class Repository {
         'ref_id': invoiceId,
         'note': '$customerName — $number',
       });
+
+      // 9. Payment ledger and payments record
       if (amountPaid > 0) {
         final paymentId = await txn.insert('payments', {
           'business_id': businessId,
@@ -543,6 +1579,7 @@ class Repository {
           'mode': paymentMode ?? 'Cash',
           'date': date,
           'type': 'in',
+          'reference': 'initial_sale',
         });
         await txn.insert('ledger', {
           'business_id': businessId,
@@ -565,12 +1602,296 @@ class Repository {
           'note': 'Receipt $number',
         });
       }
-      return invoiceId;
+
+      // 10. Update invoices table record
+      final status = resolveInvoiceStatus(total: total, amountPaid: amountPaid);
+      Map<String, dynamic> updateCfMap = {};
+      try {
+        if (customFieldsJson != null && customFieldsJson.isNotEmpty) {
+          final decoded = jsonDecode(customFieldsJson);
+          if (decoded is Map<String, dynamic>) updateCfMap = Map<String, dynamic>.from(decoded);
+        }
+      } catch (_) {}
+      if (billingAddress != null && billingAddress.isNotEmpty) {
+        updateCfMap['billing_address'] = billingAddress;
+      }
+      if (customerPhone != null && customerPhone.isNotEmpty) {
+        updateCfMap['customer_phone'] = customerPhone;
+      }
+      if (customerGstin != null && customerGstin.isNotEmpty) {
+        updateCfMap['customer_gstin'] = customerGstin;
+      }
+
+      await txn.update('invoices', {
+        'number': number,
+        'customer_id': customerId,
+        'customer_name': customerName,
+        'billing_address': billingAddress,
+        'customer_phone': customerPhone,
+        'customer_gstin': customerGstin,
+        'date': date,
+        'due_date': dueDate,
+        'gst_type': gstType,
+        'subtotal': quote.subtotal.paise,
+        'discount': quote.itemDiscount.paise + quote.invoiceDiscount.paise,
+        'discount_type': quote.lines.any((l) => l.discount.paise > 0) ? 'item' : null,
+        'taxable': quote.taxable.paise > 0 ? quote.taxable.paise : total,
+        'cgst': quote.cgst.paise,
+        'sgst': quote.sgst.paise,
+        'igst': quote.igst.paise,
+        'cess': quote.cess.paise,
+        'round_off': quote.roundOff.paise,
+        'total': total,
+        'amount_paid': amountPaid,
+        'payment_mode': paymentMode,
+        'status': status,
+        'notes': notes,
+        'ship_to_name': shipToName,
+        'ship_to_address': shipToAddress,
+        'ship_to_state': shipToState,
+        'ship_to_pincode': shipToPincode,
+        'place_of_supply': placeOfSupply,
+        'po_number': poNumber,
+        'po_date': poDate,
+        'vehicle_number': vehicleNumber,
+        'eway_bill_number': ewayBillNumber,
+        'lr_rr_number': lrRrNumber,
+        'reverse_charge': reverseCharge ? 1 : 0,
+        'custom_fields_json': jsonEncode(updateCfMap),
+        'charges_json': jsonEncode(charges.map((c) => c.toMap()).toList()),
+      }, where: 'id = ?', whereArgs: [invoiceId]);
     });
-    await _audit(businessId,
-        action: 'create', entity: 'invoice', entityId: invoiceId, after: {'number': number, 'total': quote.total.paise});
-    await _enqueueSync(businessId, entity: 'invoice', entityId: invoiceId, op: 'create', payload: number);
-    return invoiceId;
+
+    await _audit(
+      businessId,
+      action: 'update',
+      entity: 'invoice',
+      entityId: invoiceId,
+      before: beforeAudit,
+      after: {
+        'id': invoiceId,
+        'number': number,
+        'customer_name': customerName,
+        'customer_id': customerId,
+        'total': quote.total.paise,
+        'subtotal': quote.subtotal.paise,
+        'taxable': quote.taxable.paise,
+        'status': resolveInvoiceStatus(total: quote.total.paise, amountPaid: amountPaid),
+        'items_count': lines.length,
+      },
+    );
+    final invoicePayload = {
+      'id': invoiceId,
+      'businessId': businessId.toString(),
+      'number': number,
+      'customerId': customerId?.toString(),
+      'customerName': customerName,
+      'date': date,
+      'dueDate': dueDate,
+      'gstType': gstType,
+      'subtotal': quote.subtotal.paise,
+      'discount': quote.itemDiscount.paise + quote.invoiceDiscount.paise,
+      'taxable': quote.taxable.paise,
+      'cgst': quote.cgst.paise,
+      'sgst': quote.sgst.paise,
+      'igst': quote.igst.paise,
+      'roundOff': quote.roundOff.paise,
+      'total': quote.total.paise,
+      'amountPaid': amountPaid,
+      'paymentMode': paymentMode,
+      'status': resolveInvoiceStatus(total: quote.total.paise, amountPaid: amountPaid),
+      'notes': notes,
+      'items': lines.map((l) => {
+        'productId': l.productId?.toString(),
+        'name': l.name,
+        'hsn': l.hsn,
+        'quantity': l.quantity,
+        'price': l.price,
+        'discount': l.discount,
+        'gstRate': l.gstRate,
+        'taxable': l.taxable,
+        'tax': l.tax,
+      }).toList(),
+      'updatedAt': DateTime.now().toIso8601String(),
+    };
+    await _enqueueSync(businessId,
+        entity: 'invoice', entityId: invoiceId, op: 'update', payload: jsonEncode(invoicePayload));
+  }
+
+  /// Updates E-Invoice IRN or E-Way Bill compliance details for an existing invoice.
+  Future<void> updateInvoiceCompliance(
+    int businessId,
+    int invoiceId, {
+    String? irn,
+    String? ewayBillNumber,
+    String? vehicleNumber,
+    String? customFieldsJson,
+  }) async {
+    final db = await _database;
+    final values = <String, Object?>{};
+    if (irn != null) values['irn'] = irn;
+    if (ewayBillNumber != null) values['eway_bill_number'] = ewayBillNumber;
+    if (vehicleNumber != null) values['vehicle_number'] = vehicleNumber;
+    if (customFieldsJson != null) values['custom_fields_json'] = customFieldsJson;
+
+    if (values.isNotEmpty) {
+      await db.update(
+        'invoices',
+        values,
+        where: 'business_id = ? AND id = ?',
+        whereArgs: [businessId, invoiceId],
+      );
+
+      final inv = await invoice(businessId, invoiceId);
+      if (inv != null) {
+        await _enqueueSync(
+          businessId,
+          entity: 'invoice',
+          entityId: invoiceId,
+          op: 'update',
+          payload: jsonEncode(inv.toMap()),
+        );
+      }
+    }
+  }
+
+  /// MCA Audit Trail & Statutory Compliance: Cancels an invoice.
+  /// Reverts stock moves, restores inventory quantities, restores sold serial numbers,
+  /// voids ledger entries and initial payments, updates invoice status to 'Cancelled',
+  /// and writes an immutable entry into `audit_log` with before and after state.
+  Future<void> cancelInvoice(
+    int businessId,
+    int invoiceId, {
+    String? reason,
+  }) async {
+    final db = await _database;
+    String invoiceNumber = '';
+    Map<String, Object?>? beforeAudit;
+
+    await db.transaction<void>((txn) async {
+      // 1. Verify existence of invoice
+      final invRows = await txn.query('invoices',
+          where: 'business_id = ? AND id = ?',
+          whereArgs: [businessId, invoiceId],
+          limit: 1);
+      if (invRows.isEmpty) {
+        throw StateError('Invoice $invoiceId not found');
+      }
+      final inv = invRows.first;
+      if ((inv['status'] as String?)?.toLowerCase() == 'cancelled') {
+        throw StateError('Invoice $invoiceId is already cancelled');
+      }
+      invoiceNumber = inv['number'] as String? ?? 'INV-$invoiceId';
+
+      // Capture before state for MCA audit trail
+      final items = await txn.query('invoice_items',
+          where: 'invoice_id = ?', whereArgs: [invoiceId]);
+      beforeAudit = {
+        'id': invoiceId,
+        'number': invoiceNumber,
+        'customer_name': inv['customer_name'],
+        'customer_id': inv['customer_id'],
+        'total': inv['total'],
+        'taxable': inv['taxable'],
+        'status': inv['status'],
+        'date': inv['date'],
+        'items_count': items.length,
+      };
+
+      // 2. Revert inventory deductions from stock moves
+      final oldMoves = await txn.query('stock_moves',
+          where: 'ref_type = ? AND ref_id = ?', whereArgs: ['invoice', invoiceId]);
+      for (final m in oldMoves) {
+        final prodId = m['product_id'] as int?;
+        final changeQty = (m['change_qty'] as num?)?.toDouble() ?? 0.0;
+        if (prodId != null && changeQty < 0) {
+          final qtyToRestore = -changeQty;
+          final pRows = await txn.query('products',
+              where: 'id = ?', whereArgs: [prodId], limit: 1);
+          if (pRows.isNotEmpty) {
+            final curStock = (pRows.first['stock'] as num?)?.toDouble() ?? 0.0;
+            final newStock = curStock + qtyToRestore;
+            await txn.update('products', {'stock': newStock},
+                where: 'id = ?', whereArgs: [prodId]);
+            await txn.insert('stock_moves', {
+              'business_id': businessId,
+              'product_id': prodId,
+              'change_qty': qtyToRestore,
+              'qty_after': newStock,
+              'move_type': 'cancel',
+              'ref_type': 'invoice_cancel',
+              'ref_id': invoiceId,
+              'date': isoDate(DateTime.now()),
+            });
+          }
+        }
+      }
+
+      // 3. Revert serial numbers marked sold
+      await txn.update('serial_numbers', {'status': 'Available', 'sale_ref': null},
+          where: 'sale_ref = ?', whereArgs: [invoiceNumber]);
+
+      // 4. Void/delete ledger entries for this invoice
+      await txn.delete('ledger',
+          where: 'business_id = ? AND ref_type = ? AND ref_id = ?',
+          whereArgs: [businessId, 'invoice', invoiceId]);
+
+      // 5. Void/delete linked payment records and payment ledger entries
+      final linkedPayments = await txn.query('payments',
+          where: 'invoice_id = ? AND type = ?', whereArgs: [invoiceId, 'in']);
+      for (final p in linkedPayments) {
+        final pId = p['id'] as int;
+        await txn.delete('ledger',
+            where: 'business_id = ? AND ref_type = ? AND ref_id = ?',
+            whereArgs: [businessId, 'payment', pId]);
+        await txn.delete('payments', where: 'id = ?', whereArgs: [pId]);
+      }
+
+      // 6. Update invoice status to 'Cancelled'
+      final originalNotes = inv['notes'] as String? ?? '';
+      final cancelNote = reason != null && reason.trim().isNotEmpty
+          ? '[CANCELLED: ${reason.trim()}]'
+          : '[CANCELLED]';
+      final updatedNotes = originalNotes.isEmpty ? cancelNote : '$originalNotes\n$cancelNote';
+
+      await txn.update('invoices', {
+        'status': 'Cancelled',
+        'notes': updatedNotes,
+        'amount_paid': 0,
+      }, where: 'id = ?', whereArgs: [invoiceId]);
+    });
+
+    // 7. Write immutable MCA Audit Trail entry
+    await _audit(
+      businessId,
+      action: 'cancel',
+      entity: 'invoice',
+      entityId: invoiceId,
+      before: beforeAudit,
+      after: {
+        'id': invoiceId,
+        'number': invoiceNumber,
+        'status': 'Cancelled',
+        'reason': reason ?? 'Voided by user',
+        'cancelled_at': timestampNow(),
+      },
+    );
+
+    // 8. Enqueue sync
+    await _enqueueSync(
+      businessId,
+      entity: 'invoice',
+      entityId: invoiceId,
+      op: 'update',
+      payload: jsonEncode({
+        'id': invoiceId,
+        'businessId': businessId.toString(),
+        'number': invoiceNumber,
+        'status': 'Cancelled',
+        'notes': reason ?? '',
+        'updatedAt': DateTime.now().toIso8601String(),
+      }),
+    );
   }
 
   Future<int> createPurchase({
@@ -582,12 +1903,32 @@ class Repository {
     required int amountPaid,
     String? paymentMode,
     String? notes,
+    String? purchaseNumber,
+    bool isConvertedFromPO = false,
   }) async {
     final db = await _database;
+    var resolvedTotal = 0;
+    String resolvedNumber = '';
     final purchaseId = await db.transaction<int>((txn) async {
-      final seq = await txn.rawQuery(
-          'SELECT COUNT(*) AS c FROM expenses WHERE business_id = ?', [businessId]);
-      final number = 'PUR-${(seq.first['c'] as int) + 1}';
+      final bizRows = await txn.query('businesses',
+          columns: ['purchase_prefix', 'purchase_sequence'], where: 'id = ?', whereArgs: [businessId]);
+      final pfx = bizRows.isNotEmpty ? (bizRows.first['purchase_prefix'] as String? ?? 'PUR') : 'PUR';
+      final highest = await _resolveHighestPurchaseSequence(txn, businessId, pfx);
+      final nextSeq = highest + 1;
+      final number = (purchaseNumber != null && purchaseNumber.trim().isNotEmpty)
+          ? purchaseNumber.trim()
+          : InvoiceNumbering.format(pfx, nextSeq);
+      resolvedNumber = number;
+
+      final seq = InvoiceNumbering.extractSequence(number);
+      if (seq != null) {
+        final curSeq = bizRows.isNotEmpty ? (bizRows.first['purchase_sequence'] as int? ?? 0) : 0;
+        if (seq > curSeq) {
+          await txn.update('businesses', {'purchase_sequence': seq},
+              where: 'id = ?', whereArgs: [businessId]);
+        }
+      }
+
       final purchaseId = await txn.insert('expenses', {
         'business_id': businessId,
         'category': 'Purchase',
@@ -595,8 +1936,8 @@ class Repository {
         'mode': paymentMode ?? 'Credit',
         'date': date,
         'description': notes == null || notes.isEmpty
-            ? 'Purchase from $supplierName'
-            : 'Purchase from $supplierName — $notes',
+            ? 'Purchase $number from $supplierName'
+            : 'Purchase $number from $supplierName — $notes',
         'vendor': supplierName,
       });
       var total = 0;
@@ -610,26 +1951,50 @@ class Repository {
             : (await txn.query('products',
                 where: 'id = ?', whereArgs: [productId], limit: 1)).firstOrNull;
         if (product != null) {
-          final stock = (product['stock'] as num?)?.toDouble() ?? 0;
-          final costAvg = (product['cost_average'] as int? ?? 0);
-          final newStock = stock + qty;
-          final newAvg =
-              newStock == 0 ? costAvg : (costAvg * stock + price * qty) / newStock;
-          await txn.update('products', {
-            'stock': newStock,
-            'cost_average': newAvg.round(),
-          }, where: 'id = ?', whereArgs: [productId]);
-          await txn.insert('stock_moves', {
-            'business_id': businessId,
-            'product_id': productId,
-            'change_qty': qty,
-            'qty_after': stock + qty,
-            'move_type': 'purchase',
-            'ref_type': 'purchase',
-            'ref_id': purchaseId,
-            'date': date,
-          });
+          if (!isConvertedFromPO) {
+            final stock = (product['stock'] as num?)?.toDouble() ?? 0;
+            final costAvg = (product['cost_average'] as int? ?? 0);
+            final oldStock = stock > 0 ? stock : 0.0;
+            final purchasePrice = (product['purchase_price'] as num?)?.toInt() ?? price;
+            final effectiveCostAvg = costAvg > 0 ? costAvg : purchasePrice;
+            final totalQty = oldStock + qty;
+            final newAvg = totalQty > 0
+                ? ((effectiveCostAvg * oldStock + price * qty) / totalQty).round()
+                : price;
+            final newStock = stock + qty;
+            await txn.update('products', {
+              'stock': newStock,
+              'purchase_price': price,
+              'cost_average': newAvg,
+            }, where: 'id = ?', whereArgs: [productId]);
+            await txn.insert('stock_moves', {
+              'business_id': businessId,
+              'product_id': productId,
+              'change_qty': qty,
+              'qty_after': stock + qty,
+              'move_type': 'purchase',
+              'ref_type': 'purchase',
+              'ref_id': purchaseId,
+              'date': date,
+            });
+          } else {
+            await txn.update('products', {
+              'purchase_price': price,
+            }, where: 'id = ?', whereArgs: [productId]);
+          }
         }
+        await txn.insert('purchase_items', {
+          'purchase_id': purchaseId,
+          'product_id': productId,
+          'name': name,
+          'quantity': qty,
+          'price': price,
+          'tax': gstRate,
+          'taxable': lineAmount,
+          'discount': 0,
+          'unit': (product != null ? product['unit'] as String? : null) ?? 'pc',
+          'hsn': product != null ? product['hsn'] as String? : null,
+        });
         await txn.insert('ledger', {
           'business_id': businessId,
           'date': date,
@@ -641,6 +2006,7 @@ class Repository {
           'note': '$name x${_qty(qty)} from $supplierName',
         });
       }
+      resolvedTotal = total;
       await txn.update('expenses', {'amount': total}, where: 'id = ?', whereArgs: [purchaseId]);
       await txn.insert('ledger', {
         'business_id': businessId,
@@ -663,6 +2029,7 @@ class Repository {
           'mode': paymentMode ?? 'Cash',
           'date': date,
           'type': 'out',
+          'reference': 'initial_purchase',
           'notes': 'Payment for $number',
         });
         await txn.insert('ledger', {
@@ -689,8 +2056,372 @@ class Repository {
       return purchaseId;
     });
     await _audit(businessId, action: 'create', entity: 'purchase', entityId: purchaseId);
-    await _enqueueSync(businessId, entity: 'purchase', entityId: purchaseId, op: 'create');
+    final purchasePayload = {
+      'id': purchaseId,
+      'businessId': businessId.toString(),
+      'number': resolvedNumber,
+      'vendor': supplierName,
+      'supplierId': supplierId?.toString(),
+      'supplierName': supplierName,
+      'amount': resolvedTotal,
+      'mode': paymentMode ?? 'Credit',
+      'date': date,
+      'description': notes == null || notes.isEmpty
+          ? 'Purchase $resolvedNumber from $supplierName'
+          : 'Purchase $resolvedNumber from $supplierName — $notes',
+      'notes': notes,
+      'items': items.map((it) => {
+        'productId': it.$1,
+        'name': it.$2,
+        'quantity': it.$3,
+        'price': it.$4,
+        'tax': it.$5,
+        'gstRate': it.$5,
+        'unit': 'pc',
+      }).toList(),
+      'updatedAt': DateTime.now().toIso8601String(),
+    };
+    await _enqueueSync(businessId, entity: 'purchase', entityId: purchaseId, op: 'create', payload: jsonEncode(purchasePayload));
     return purchaseId;
+  }
+
+  Future<PurchaseBill?> purchase(int businessId, int purchaseId) async {
+    final db = await _database;
+    final expRows = await db.query(
+      'expenses',
+      where: 'id = ? AND business_id = ? AND category = ?',
+      whereArgs: [purchaseId, businessId, 'Purchase'],
+      limit: 1,
+    );
+    if (expRows.isEmpty) return null;
+    final r = expRows.first;
+    final total = (r['amount'] as num?)?.toInt() ?? 0;
+    final vendor = r['vendor'] as String?;
+    final date = r['date'] as String? ?? todayIso();
+    final mode = r['mode'] as String? ?? 'Cash';
+    final desc = r['description'] as String? ?? '';
+
+    String number = 'PUR-$purchaseId';
+    String? notes;
+    if (desc.startsWith('Purchase ')) {
+      final rem = desc.substring('Purchase '.length);
+      final fromIdx = rem.indexOf(' from ');
+      if (fromIdx != -1) {
+        number = rem.substring(0, fromIdx).trim();
+        final rest = rem.substring(fromIdx + ' from '.length);
+        final dashIdx = rest.indexOf(' — ');
+        if (dashIdx != -1) {
+          notes = rest.substring(dashIdx + ' — '.length).trim();
+        }
+      }
+    }
+
+    Supplier? supp;
+    if (vendor != null && vendor.isNotEmpty) {
+      final suppRows = await db.query(
+        'suppliers',
+        where: 'business_id = ? AND name = ?',
+        whereArgs: [businessId, vendor],
+        limit: 1,
+      );
+      if (suppRows.isNotEmpty) {
+        supp = Supplier.fromMap(suppRows.first);
+      }
+    }
+
+    final payRows = await db.query(
+      'payments',
+      where: "business_id = ? AND party_type = 'supplier' AND invoice_number = ?",
+      whereArgs: [businessId, number],
+    );
+    var paid = 0;
+    for (final p in payRows) {
+      paid += (p['amount'] as num?)?.toInt() ?? 0;
+    }
+    if (mode == 'Cash' && paid == 0 && total > 0) {
+      paid = total;
+    }
+
+    List<InvoiceLine> lines = [];
+    final itemRows = await db.query(
+      'purchase_items',
+      where: 'purchase_id = ?',
+      whereArgs: [purchaseId],
+    );
+    if (itemRows.isNotEmpty) {
+      for (final m in itemRows) {
+        final pid = m['product_id'] as int?;
+        final price = (m['price'] as num?)?.toInt() ?? 0;
+        final qty = (m['quantity'] as num?)?.toDouble() ?? 1.0;
+        final rawTax = (m['tax'] as num?)?.toInt() ?? 0;
+        var gst = (m['gst_rate'] as num?)?.toInt() ?? (rawTax <= 100 ? rawTax : 0);
+        final disc = (m['discount'] as num?)?.toInt() ?? 0;
+        int taxable = (m['taxable'] as num?)?.toInt() ?? 0;
+        if (taxable == 0 && price > 0) {
+          taxable = (price * qty).round() - disc;
+        }
+        String? hsn = m['hsn'] as String?;
+        String? unit = m['unit'] as String?;
+        if (pid != null && (hsn == null || hsn.isEmpty || unit == null || unit.isEmpty || gst == 0)) {
+          final pRows = await db.query('products', columns: ['hsn', 'unit', 'gst_rate'], where: 'id = ?', whereArgs: [pid], limit: 1);
+          if (pRows.isNotEmpty) {
+            hsn ??= pRows.first['hsn'] as String?;
+            unit ??= pRows.first['unit'] as String?;
+            if (gst == 0 && (pRows.first['gst_rate'] as num?) != null) {
+              gst = (pRows.first['gst_rate'] as num).toInt();
+            }
+          }
+        }
+        final taxPaise = gst > 0
+            ? (taxable * (gst / 100)).round()
+            : (rawTax > 100 ? rawTax : 0);
+        lines.add(InvoiceLine(
+          productId: pid,
+          name: m['name'] as String? ?? 'Item',
+          hsn: hsn,
+          quantity: qty,
+          price: price,
+          discount: disc,
+          taxable: taxable,
+          tax: taxPaise,
+          unit: unit,
+          gstRate: gst,
+        ));
+      }
+    } else {
+      final moves = await db.query(
+        'stock_moves',
+        where: "business_id = ? AND ref_type = 'purchase' AND ref_id = ?",
+        whereArgs: [businessId, purchaseId],
+      );
+      for (final m in moves) {
+        final pid = m['product_id'] as int?;
+        final qty = (m['change_qty'] as num?)?.toDouble() ?? 1.0;
+        String name = 'Item';
+        int price = 0;
+        int gstRate = 0;
+        String? unit;
+        String? hsn;
+        if (pid != null) {
+          final pRows = await db.query('products', where: 'id = ?', whereArgs: [pid], limit: 1);
+          if (pRows.isNotEmpty) {
+            final p = pRows.first;
+            name = p['name'] as String? ?? 'Item';
+            price = (p['purchase_price'] as num?)?.toInt() ?? (p['cost_average'] as num?)?.toInt() ?? 0;
+            gstRate = (p['gst_rate'] as num?)?.toInt() ?? 0;
+            unit = p['unit'] as String?;
+            hsn = p['hsn'] as String?;
+          }
+        }
+        final taxable = (price * qty).round();
+        final taxPaise = gstRate > 0 ? (taxable * (gstRate / 100)).round() : 0;
+        lines.add(InvoiceLine(
+          productId: pid,
+          name: name,
+          hsn: hsn,
+          quantity: qty,
+          price: price,
+          taxable: taxable,
+          tax: taxPaise,
+          unit: unit,
+          gstRate: gstRate,
+        ));
+      }
+    }
+
+    return PurchaseBill(
+      id: purchaseId,
+      businessId: businessId,
+      number: number,
+      supplierId: supp?.id,
+      supplierName: vendor,
+      supplierGstin: supp?.gstin,
+      supplierPhone: supp?.phone,
+      supplierAddress: supp?.address,
+      date: date,
+      total: total,
+      amountPaid: paid,
+      outstanding: (total - paid).clamp(0, total),
+      paymentMode: mode,
+      notes: notes,
+      lines: lines,
+    );
+  }
+
+  Future<void> updatePurchase({
+    required int purchaseId,
+    required int businessId,
+    required int? supplierId,
+    required String supplierName,
+    required String date,
+    required List<(int?, String, double, int, int)> items,
+    required int amountPaid,
+    String? paymentMode,
+    String? notes,
+    required String purchaseNumber,
+  }) async {
+    final db = await _database;
+    var resolvedTotal = 0;
+    await db.transaction((txn) async {
+      final prevMoves = await txn.query(
+        'stock_moves',
+        where: "business_id = ? AND ref_type = 'purchase' AND ref_id = ?",
+        whereArgs: [businessId, purchaseId],
+      );
+      for (final m in prevMoves) {
+        final pid = m['product_id'] as int?;
+        final qty = (m['change_qty'] as num?)?.toDouble() ?? 0.0;
+        if (pid != null && qty > 0) {
+          final pRows = await txn.query('products', where: 'id = ?', whereArgs: [pid], limit: 1);
+          if (pRows.isNotEmpty) {
+            final curStock = (pRows.first['stock'] as num?)?.toDouble() ?? 0;
+            await txn.update('products', {'stock': curStock - qty}, where: 'id = ?', whereArgs: [pid]);
+          }
+        }
+      }
+      await txn.delete('stock_moves', where: "business_id = ? AND ref_type = 'purchase' AND ref_id = ?", whereArgs: [businessId, purchaseId]);
+      await txn.delete('ledger', where: "business_id = ? AND ref_type = 'purchase' AND ref_id = ?", whereArgs: [businessId, purchaseId]);
+      await txn.delete('purchase_items', where: 'purchase_id = ?', whereArgs: [purchaseId]);
+
+      var total = 0;
+      for (final item in items) {
+        final (productId, name, qty, price, gstRate) = item;
+        final lineAmount = (price * qty).round();
+        final taxAmount = (price * qty * gstRate / 100).round();
+        total += lineAmount + taxAmount;
+        Map<String, Object?>? prodMap;
+        if (productId != null) {
+          final pRows = await txn.query('products', where: 'id = ?', whereArgs: [productId], limit: 1);
+          if (pRows.isNotEmpty) {
+            prodMap = pRows.first;
+            final stock = (prodMap['stock'] as num?)?.toDouble() ?? 0;
+            final costAvg = (prodMap['cost_average'] as int? ?? 0);
+            final oldStock = stock > 0 ? stock : 0.0;
+            final purchasePrice = (prodMap['purchase_price'] as num?)?.toInt() ?? price;
+            final effectiveCostAvg = costAvg > 0 ? costAvg : purchasePrice;
+            final totalQty = oldStock + qty;
+            final newAvg = totalQty > 0
+                ? ((effectiveCostAvg * oldStock + price * qty) / totalQty).round()
+                : price;
+            final newStock = stock + qty;
+            await txn.update('products', {
+              'stock': newStock,
+              'purchase_price': price,
+              'cost_average': newAvg,
+            }, where: 'id = ?', whereArgs: [productId]);
+            await txn.insert('stock_moves', {
+              'business_id': businessId,
+              'product_id': productId,
+              'change_qty': qty,
+              'qty_after': newStock,
+              'move_type': 'purchase',
+              'ref_type': 'purchase',
+              'ref_id': purchaseId,
+              'date': date,
+            });
+          }
+        }
+        await txn.insert('purchase_items', {
+          'purchase_id': purchaseId,
+          'product_id': productId,
+          'name': name,
+          'quantity': qty,
+          'price': price,
+          'tax': gstRate,
+          'taxable': lineAmount,
+          'discount': 0,
+          'unit': (prodMap != null ? prodMap['unit'] as String? : null) ?? 'pc',
+          'hsn': prodMap != null ? prodMap['hsn'] as String? : null,
+        });
+        await txn.insert('ledger', {
+          'business_id': businessId,
+          'date': date,
+          'account': 'purchases',
+          'debit': lineAmount + taxAmount,
+          'credit': 0,
+          'ref_type': 'purchase',
+          'ref_id': purchaseId,
+          'note': '$name x${_qty(qty)} from $supplierName',
+        });
+      }
+      resolvedTotal = total;
+
+      await txn.update('expenses', {
+        'amount': total,
+        'mode': paymentMode ?? 'Credit',
+        'date': date,
+        'description': notes == null || notes.isEmpty
+            ? 'Purchase $purchaseNumber from $supplierName'
+            : 'Purchase $purchaseNumber from $supplierName — $notes',
+        'vendor': supplierName,
+      }, where: 'id = ? AND business_id = ?', whereArgs: [purchaseId, businessId]);
+
+      await txn.insert('ledger', {
+        'business_id': businessId,
+        'date': date,
+        'account': 'supplier:${supplierId ?? 0}',
+        'debit': 0,
+        'credit': total,
+        'ref_type': 'purchase',
+        'ref_id': purchaseId,
+        'note': '$supplierName — $purchaseNumber',
+      });
+    });
+    await _audit(businessId, action: 'update', entity: 'purchase', entityId: purchaseId);
+    final purchasePayload = {
+      'id': purchaseId,
+      'businessId': businessId.toString(),
+      'number': purchaseNumber,
+      'vendor': supplierName,
+      'supplierId': supplierId?.toString(),
+      'supplierName': supplierName,
+      'amount': resolvedTotal,
+      'mode': paymentMode ?? 'Credit',
+      'date': date,
+      'description': notes == null || notes.isEmpty
+          ? 'Purchase $purchaseNumber from $supplierName'
+          : 'Purchase $purchaseNumber from $supplierName — $notes',
+      'notes': notes,
+      'items': items.map((it) => {
+        'productId': it.$1,
+        'name': it.$2,
+        'quantity': it.$3,
+        'price': it.$4,
+        'tax': it.$5,
+        'gstRate': it.$5,
+        'unit': 'pc',
+      }).toList(),
+      'updatedAt': DateTime.now().toIso8601String(),
+    };
+    await _enqueueSync(businessId, entity: 'purchase', entityId: purchaseId, op: 'upsert', payload: jsonEncode(purchasePayload));
+  }
+
+  Future<void> deletePurchase(int businessId, int purchaseId) async {
+    final db = await _database;
+    await db.transaction((txn) async {
+      final prevMoves = await txn.query(
+        'stock_moves',
+        where: "business_id = ? AND ref_type = 'purchase' AND ref_id = ?",
+        whereArgs: [businessId, purchaseId],
+      );
+      for (final m in prevMoves) {
+        final pid = m['product_id'] as int?;
+        final qty = (m['change_qty'] as num?)?.toDouble() ?? 0.0;
+        if (pid != null && qty > 0) {
+          final pRows = await txn.query('products', where: 'id = ?', whereArgs: [pid], limit: 1);
+          if (pRows.isNotEmpty) {
+            final curStock = (pRows.first['stock'] as num?)?.toDouble() ?? 0;
+            await txn.update('products', {'stock': curStock - qty}, where: 'id = ?', whereArgs: [pid]);
+          }
+        }
+      }
+      await txn.delete('stock_moves', where: "business_id = ? AND ref_type = 'purchase' AND ref_id = ?", whereArgs: [businessId, purchaseId]);
+      await txn.delete('ledger', where: "business_id = ? AND ref_type = 'purchase' AND ref_id = ?", whereArgs: [businessId, purchaseId]);
+      await txn.delete('purchase_items', where: 'purchase_id = ?', whereArgs: [purchaseId]);
+      await txn.delete('expenses', where: 'id = ? AND business_id = ?', whereArgs: [purchaseId, businessId]);
+    });
+    await _audit(businessId, action: 'delete', entity: 'purchase', entityId: purchaseId);
+    await _enqueueSync(businessId, entity: 'purchase', entityId: purchaseId, op: 'delete');
   }
 
   Future<int> recordExpense({
@@ -744,7 +2475,18 @@ class Repository {
       'note': description,
     });
     await _audit(businessId, action: 'create', entity: 'expense', entityId: id);
-    await _enqueueSync(businessId, entity: 'expense', entityId: id, op: 'create');
+    final expMap = {
+      'id': id,
+      'businessId': businessId.toString(),
+      'category': category,
+      'amount': amount,
+      'mode': mode,
+      'date': date,
+      'description': description,
+      'vendor': vendor,
+      'updatedAt': DateTime.now().toIso8601String(),
+    };
+    await _enqueueSync(businessId, entity: 'expense', entityId: id, op: 'create', payload: jsonEncode(expMap));
     return id;
   }
 
@@ -814,6 +2556,7 @@ class Repository {
         'mode': mode ?? 'Cash',
         'date': date,
         'type': isIn ? 'in' : 'out',
+        'reference': 'receipt',
       });
 
       final cashAccount = mode == 'Cash' ? 'cash' : 'bank';
@@ -891,8 +2634,56 @@ class Repository {
       return paymentId;
     });
     await _audit(businessId, action: 'create', entity: 'payment', entityId: id);
-    await _enqueueSync(businessId, entity: 'payment', entityId: id, op: 'create');
+    final payRows = await db.query('payments', where: 'id = ?', whereArgs: [id], limit: 1);
+    final payMap = payRows.isNotEmpty ? Map<String, dynamic>.from(payRows.first) : <String, dynamic>{
+      'id': id,
+      'business_id': businessId,
+      'party_type': partyType,
+      'party_id': partyId,
+      'party_name': partyName,
+      'amount': amount,
+      'mode': mode ?? 'Cash',
+      'date': date,
+      'type': partyType == 'customer' ? 'in' : 'out',
+      'reference': 'receipt',
+    };
+    payMap['businessId'] = businessId.toString();
+    payMap['partyType'] = payMap['party_type'] ?? partyType;
+    payMap['partyId'] = payMap['party_id']?.toString() ?? partyId?.toString();
+    payMap['partyName'] = payMap['party_name'] ?? partyName;
+    payMap['invoiceId'] = payMap['invoice_id']?.toString();
+    payMap['invoiceNumber'] = payMap['invoice_number'];
+    payMap['updatedAt'] = DateTime.now().toIso8601String();
+    await _enqueueSync(businessId, entity: 'payment', entityId: id, op: 'create', payload: jsonEncode(payMap));
     return id;
+  }
+
+  Future<void> deletePayment(int businessId, int paymentId) async {
+    final db = await _database;
+    await db.transaction((txn) async {
+      final rows = await txn.query('payments', where: 'id = ? AND business_id = ?', whereArgs: [paymentId, businessId], limit: 1);
+      if (rows.isNotEmpty) {
+        final p = rows.first;
+        final invId = p['invoice_id'] as int?;
+        final amt = p['amount'] as int? ?? 0;
+        if (invId != null && amt > 0) {
+          final invRows = await txn.query('invoices', where: 'id = ?', whereArgs: [invId], limit: 1);
+          if (invRows.isNotEmpty) {
+            final curPaid = invRows.first['amount_paid'] as int? ?? 0;
+            final invTotal = invRows.first['total'] as int? ?? 0;
+            final newPaid = (curPaid - amt).clamp(0, invTotal);
+            await txn.update('invoices', {
+              'amount_paid': newPaid,
+              'status': resolveInvoiceStatus(total: invTotal, amountPaid: newPaid),
+            }, where: 'id = ?', whereArgs: [invId]);
+          }
+        }
+      }
+      await txn.delete('ledger', where: "business_id = ? AND ref_type = 'payment' AND ref_id = ?", whereArgs: [businessId, paymentId]);
+      await txn.delete('payments', where: 'id = ? AND business_id = ?', whereArgs: [paymentId, businessId]);
+    });
+    await _audit(businessId, action: 'delete', entity: 'payment', entityId: paymentId);
+    await _enqueueSync(businessId, entity: 'payment', entityId: paymentId, op: 'delete');
   }
 
   Future<List<Invoice>> invoices(int businessId) async {
@@ -901,6 +2692,51 @@ class Repository {
         where: 'business_id = ?', whereArgs: [businessId],
         orderBy: 'date DESC, id DESC');
     return rows.map(Invoice.fromMap).toList();
+  }
+
+  Future<int> getInvoicesCount(int businessId) async {
+    final db = await _database;
+    final res = await db.rawQuery(
+      'SELECT COUNT(*) as cnt FROM invoices WHERE business_id = ?',
+      [businessId],
+    );
+    return res.isNotEmpty ? (res.first['cnt'] as int? ?? 0) : 0;
+  }
+
+  Future<int> getCustomersCount(int businessId) async {
+    final db = await _database;
+    final res = await db.rawQuery(
+      'SELECT COUNT(*) as cnt FROM customers WHERE business_id = ?',
+      [businessId],
+    );
+    return res.isNotEmpty ? (res.first['cnt'] as int? ?? 0) : 0;
+  }
+
+  Future<int> getSuppliersCount(int businessId) async {
+    final db = await _database;
+    final res = await db.rawQuery(
+      'SELECT COUNT(*) as cnt FROM suppliers WHERE business_id = ?',
+      [businessId],
+    );
+    return res.isNotEmpty ? (res.first['cnt'] as int? ?? 0) : 0;
+  }
+
+  Future<int> getProductsCount(int businessId) async {
+    final db = await _database;
+    final res = await db.rawQuery(
+      'SELECT COUNT(*) as cnt FROM products WHERE business_id = ?',
+      [businessId],
+    );
+    return res.isNotEmpty ? (res.first['cnt'] as int? ?? 0) : 0;
+  }
+
+  Future<int> getPurchasesCount(int businessId) async {
+    final db = await _database;
+    final res = await db.rawQuery(
+      "SELECT COUNT(*) as cnt FROM expenses WHERE business_id = ? AND category = 'Purchase'",
+      [businessId],
+    );
+    return res.isNotEmpty ? (res.first['cnt'] as int? ?? 0) : 0;
   }
 
   Future<Invoice?> invoice(int businessId, int id) async {
@@ -917,16 +2753,132 @@ class Repository {
 
   Future<int> finalizeQuotation(Quotation quote) async {
     final db = await _database;
+    final bizId = quote.businessId ?? session.businessId!;
     final id = await db.transaction<int>((txn) async {
-      final qId = await txn.insert('quotations', quote.toMap()..['business_id'] = quote.businessId ?? session.businessId);
+      final qMap = <String, Object?>{
+        'business_id': bizId,
+        'number': quote.number,
+        'customer_id': quote.customerId,
+        'customer_name': quote.customerName,
+        'date': quote.date,
+        'expiry_date': quote.expiryDate,
+        'gst_type': quote.gstType,
+        'subtotal': quote.subtotal,
+        'discount': quote.discount,
+        'taxable': quote.taxable,
+        'cgst': quote.cgst,
+        'sgst': quote.sgst,
+        'igst': quote.igst,
+        'total': quote.total,
+        'status': quote.status,
+        'notes': quote.notes,
+        'is_proforma': quote.isProforma ? 1 : 0,
+      };
+
+      int qId;
+      try {
+        qId = await txn.insert('quotations', qMap);
+      } catch (e) {
+        final fallbackMap = Map<String, Object?>.from(qMap)..remove('is_proforma');
+        qId = await txn.insert('quotations', fallbackMap);
+      }
+
       for (final line in quote.lines) {
-        await txn.insert('quotation_items', line.toMap()..['quotation_id'] = qId);
+        final itemMap = <String, Object?>{
+          'quotation_id': qId,
+          'product_id': line.productId,
+          'name': line.name,
+          'hsn': line.hsn,
+          'gst_rate': line.gstRate,
+          'quantity': line.quantity,
+          'price': line.price,
+          'discount': line.discount,
+          'discount_percent': line.discountPercent,
+          'taxable': line.taxable,
+          'tax': line.tax,
+          'unit': line.unit,
+        };
+        try {
+          await txn.insert('quotation_items', itemMap);
+        } catch (_) {
+          final fallbackItemMap = Map<String, Object?>.from(itemMap)
+            ..remove('discount_percent')
+            ..remove('unit');
+          await txn.insert('quotation_items', fallbackItemMap);
+        }
+      }
+      final seq = InvoiceNumbering.extractSequence(quote.number);
+      if (seq != null) {
+        final currentSeqRows = await txn.query('businesses',
+            columns: ['quotation_sequence'], where: 'id = ?', whereArgs: [bizId]);
+        final curSeq = currentSeqRows.isNotEmpty ? (currentSeqRows.first['quotation_sequence'] as int? ?? 0) : 0;
+        if (seq > curSeq) {
+          await txn.update('businesses', {'quotation_sequence': seq},
+              where: 'id = ?', whereArgs: [bizId]);
+        }
       }
       return qId;
     });
-    await _audit(quote.businessId ?? session.businessId!,
-        action: 'create', entity: 'quotation', entityId: id);
+    await _audit(bizId, action: 'create', entity: 'quotation', entityId: id);
     return id;
+  }
+
+  Future<void> updateQuotation(Quotation quote) async {
+    final db = await _database;
+    final bizId = quote.businessId ?? session.businessId!;
+    await db.transaction((txn) async {
+      final qMap = <String, Object?>{
+        'business_id': bizId,
+        'number': quote.number,
+        'customer_id': quote.customerId,
+        'customer_name': quote.customerName,
+        'date': quote.date,
+        'expiry_date': quote.expiryDate,
+        'gst_type': quote.gstType,
+        'subtotal': quote.subtotal,
+        'discount': quote.discount,
+        'taxable': quote.taxable,
+        'cgst': quote.cgst,
+        'sgst': quote.sgst,
+        'igst': quote.igst,
+        'total': quote.total,
+        'status': quote.status,
+        'notes': quote.notes,
+        'is_proforma': quote.isProforma ? 1 : 0,
+      };
+      try {
+        await txn.update('quotations', qMap, where: 'id = ? AND business_id = ?', whereArgs: [quote.id, bizId]);
+      } catch (_) {
+        final fallbackMap = Map<String, Object?>.from(qMap)..remove('is_proforma');
+        await txn.update('quotations', fallbackMap, where: 'id = ? AND business_id = ?', whereArgs: [quote.id, bizId]);
+      }
+      await txn.delete('quotation_items', where: 'quotation_id = ?', whereArgs: [quote.id]);
+      for (final line in quote.lines) {
+        final itemMap = <String, Object?>{
+          'quotation_id': quote.id,
+          'product_id': line.productId,
+          'name': line.name,
+          'hsn': line.hsn,
+          'gst_rate': line.gstRate,
+          'quantity': line.quantity,
+          'price': line.price,
+          'discount': line.discount,
+          'discount_percent': line.discountPercent,
+          'taxable': line.taxable,
+          'tax': line.tax,
+          'unit': line.unit,
+        };
+        try {
+          await txn.insert('quotation_items', itemMap);
+        } catch (_) {
+          final fallbackItemMap = Map<String, Object?>.from(itemMap)
+            ..remove('discount_percent')
+            ..remove('unit');
+          await txn.insert('quotation_items', fallbackItemMap);
+        }
+      }
+    });
+    await _audit(bizId, action: 'update', entity: 'quotation', entityId: quote.id);
   }
 
   Future<List<Quotation>> quotations(int businessId) async {
@@ -947,6 +2899,34 @@ class Repository {
         where: 'quotation_id = ?', whereArgs: [id], orderBy: 'id ASC');
     quote.lines = items.map(InvoiceLine.fromMap).toList();
     return quote;
+  }
+
+  Future<List<Quotation>> quotationsForParty(int businessId, int customerId) async {
+    final db = await _database;
+    final rows = await db.query(
+      'quotations',
+      where: 'business_id = ? AND customer_id = ?',
+      whereArgs: [businessId, customerId],
+      orderBy: 'date DESC, id DESC',
+    );
+    final quotes = rows.map(Quotation.fromMap).toList();
+    for (final q in quotes) {
+      if (q.id != null) {
+        final items = await db.query('quotation_items',
+            where: 'quotation_id = ?', whereArgs: [q.id], orderBy: 'id ASC');
+        q.lines = items.map(InvoiceLine.fromMap).toList();
+      }
+    }
+    return quotes;
+  }
+
+  Future<void> deleteQuotation(int businessId, int quotationId) async {
+    final db = await _database;
+    await db.transaction((txn) async {
+      await txn.delete('quotation_items', where: 'quotation_id = ?', whereArgs: [quotationId]);
+      await txn.delete('quotations', where: 'business_id = ? AND id = ?', whereArgs: [businessId, quotationId]);
+    });
+    await _audit(businessId, action: 'delete', entity: 'quotation', entityId: quotationId);
   }
 
   Future<int> finalizeReturn(TransactionReturn ret) async {
@@ -1096,12 +3076,20 @@ class Repository {
     final id = await db.transaction<int>((txn) async {
       final orderId = await txn.insert('sales_orders', order.toMap()..['business_id'] = order.businessId ?? session.businessId);
       for (final line in order.lines) {
+        final lineTaxable = line.taxable > 0 ? line.taxable : (line.price * line.quantity).round() - line.discount;
+        final lineTax = line.tax > 0 ? line.tax : (line.gstRate > 0 ? (lineTaxable * line.gstRate / 100).round() : 0);
         await txn.insert('sales_order_items', {
           'order_id': orderId,
           'product_id': line.productId,
           'name': line.name,
           'quantity': line.quantity,
           'price': line.price,
+          'unit': line.unit,
+          'gst_rate': line.gstRate,
+          'taxable': lineTaxable,
+          'tax': lineTax,
+          'discount': line.discount,
+          'hsn': line.hsn,
         });
       }
       return orderId;
@@ -1112,20 +3100,64 @@ class Repository {
 
   Future<int> finalizePurchaseOrder(PurchaseOrder order) async {
     final db = await _database;
+    final bizId = order.businessId ?? session.businessId!;
     final id = await db.transaction<int>((txn) async {
-      final orderId = await txn.insert('purchase_orders', order.toMap()..['business_id'] = order.businessId ?? session.businessId);
+      final orderId = await txn.insert('purchase_orders', order.toMap()..['business_id'] = bizId);
       for (final line in order.lines) {
+        final lineTaxable = line.taxable > 0 ? line.taxable : (line.price * line.quantity).round() - line.discount;
+        final lineTax = line.tax > 0 ? line.tax : (line.gstRate > 0 ? (lineTaxable * line.gstRate / 100).round() : 0);
         await txn.insert('purchase_order_items', {
           'order_id': orderId,
           'product_id': line.productId,
           'name': line.name,
           'quantity': line.quantity,
           'price': line.price,
+          'unit': line.unit,
+          'gst_rate': line.gstRate,
+          'taxable': lineTaxable,
+          'tax': lineTax,
+          'discount': line.discount,
+          'hsn': line.hsn,
         });
+
+        // Restock inventory & update product purchase price
+        if (line.productId != null) {
+          final prodRows = await txn.query('products', where: 'id = ?', whereArgs: [line.productId], limit: 1);
+          if (prodRows.isNotEmpty) {
+            final product = prodRows.first;
+            final stock = (product['stock'] as num?)?.toDouble() ?? 0;
+            final costAvg = (product['cost_average'] as int? ?? 0);
+            final oldStock = stock > 0 ? stock : 0.0;
+            final purchasePrice = (product['purchase_price'] as num?)?.toInt() ?? line.price;
+            final effectiveCostAvg = costAvg > 0 ? costAvg : purchasePrice;
+            final totalQty = oldStock + line.quantity;
+            final newAvg = totalQty > 0
+                ? ((effectiveCostAvg * oldStock + line.price * line.quantity) / totalQty).round()
+                : line.price;
+            final newStock = stock + line.quantity;
+
+            await txn.update('products', {
+              'stock': newStock,
+              'purchase_price': line.price,
+              'cost_average': newAvg,
+            }, where: 'id = ?', whereArgs: [line.productId]);
+
+            await txn.insert('stock_moves', {
+              'business_id': bizId,
+              'product_id': line.productId,
+              'change_qty': line.quantity,
+              'qty_after': newStock,
+              'move_type': 'purchase_order',
+              'ref_type': 'purchase_order',
+              'ref_id': orderId,
+              'date': order.date,
+            });
+          }
+        }
       }
       return orderId;
     });
-    await _audit(order.businessId ?? session.businessId!, action: 'create', entity: 'purchase_order', entityId: id);
+    await _audit(bizId, action: 'create', entity: 'purchase_order', entityId: id);
     return id;
   }
 
@@ -1139,12 +3171,158 @@ class Repository {
           'product_id': line.productId,
           'name': line.name,
           'quantity': line.quantity,
+          'price': line.price,
+          'unit': line.unit,
         });
       }
       return challanId;
     });
     await _audit(challan.businessId ?? session.businessId!, action: 'create', entity: 'delivery_challan', entityId: id);
     return id;
+  }
+
+  Future<void> updateDeliveryChallan(DeliveryChallan challan) async {
+    final db = await _database;
+    final bizId = challan.businessId ?? session.businessId!;
+    await db.transaction((txn) async {
+      await txn.update(
+        'delivery_challans',
+        challan.toMap()..['business_id'] = bizId,
+        where: 'id = ? AND business_id = ?',
+        whereArgs: [challan.id, bizId],
+      );
+      await txn.delete('delivery_challan_items', where: 'challan_id = ?', whereArgs: [challan.id]);
+      for (final line in challan.lines) {
+        await txn.insert('delivery_challan_items', {
+          'challan_id': challan.id,
+          'product_id': line.productId,
+          'name': line.name,
+          'quantity': line.quantity,
+          'price': line.price,
+          'unit': line.unit,
+        });
+      }
+    });
+    await _audit(bizId, action: 'update', entity: 'delivery_challan', entityId: challan.id);
+  }
+
+  Future<void> updateSalesOrder(SalesOrder order) async {
+    final db = await _database;
+    final bizId = order.businessId ?? session.businessId!;
+    await db.transaction((txn) async {
+      await txn.update(
+        'sales_orders',
+        order.toMap()..['business_id'] = bizId,
+        where: 'id = ? AND business_id = ?',
+        whereArgs: [order.id, bizId],
+      );
+      await txn.delete('sales_order_items', where: 'order_id = ?', whereArgs: [order.id]);
+      for (final line in order.lines) {
+        final lineTaxable = line.taxable > 0 ? line.taxable : (line.price * line.quantity).round() - line.discount;
+        final lineTax = line.tax > 0 ? line.tax : (line.gstRate > 0 ? (lineTaxable * line.gstRate / 100).round() : 0);
+        await txn.insert('sales_order_items', {
+          'order_id': order.id,
+          'product_id': line.productId,
+          'name': line.name,
+          'quantity': line.quantity,
+          'price': line.price,
+          'unit': line.unit,
+          'gst_rate': line.gstRate,
+          'taxable': lineTaxable,
+          'tax': lineTax,
+          'discount': line.discount,
+          'hsn': line.hsn,
+        });
+      }
+    });
+    await _audit(bizId, action: 'update', entity: 'sales_order', entityId: order.id!);
+  }
+
+  Future<void> updatePurchaseOrder(PurchaseOrder order) async {
+    final db = await _database;
+    final bizId = order.businessId ?? session.businessId!;
+    await db.transaction((txn) async {
+      await txn.update(
+        'purchase_orders',
+        order.toMap()..['business_id'] = bizId,
+        where: 'id = ? AND business_id = ?',
+        whereArgs: [order.id, bizId],
+      );
+
+      // Revert previous stock moves for this PO
+      final prevMoves = await txn.query('stock_moves',
+          where: "business_id = ? AND ref_type = 'purchase_order' AND ref_id = ?",
+          whereArgs: [bizId, order.id]);
+      for (final m in prevMoves) {
+        final pid = m['product_id'] as int?;
+        final change = (m['change_qty'] as num?)?.toDouble() ?? 0.0;
+        if (pid != null && change > 0) {
+          final pRows = await txn.query('products', where: 'id = ?', whereArgs: [pid], limit: 1);
+          if (pRows.isNotEmpty) {
+            final curStock = (pRows.first['stock'] as num?)?.toDouble() ?? 0.0;
+            await txn.update('products', {'stock': curStock - change}, where: 'id = ?', whereArgs: [pid]);
+          }
+        }
+      }
+      await txn.delete('stock_moves',
+          where: "business_id = ? AND ref_type = 'purchase_order' AND ref_id = ?",
+          whereArgs: [bizId, order.id]);
+
+      await txn.delete('purchase_order_items', where: 'order_id = ?', whereArgs: [order.id]);
+      for (final line in order.lines) {
+        final lineTaxable = line.taxable > 0 ? line.taxable : (line.price * line.quantity).round() - line.discount;
+        final lineTax = line.tax > 0 ? line.tax : (line.gstRate > 0 ? (lineTaxable * line.gstRate / 100).round() : 0);
+        await txn.insert('purchase_order_items', {
+          'order_id': order.id,
+          'product_id': line.productId,
+          'name': line.name,
+          'quantity': line.quantity,
+          'price': line.price,
+          'unit': line.unit,
+          'gst_rate': line.gstRate,
+          'taxable': lineTaxable,
+          'tax': lineTax,
+          'discount': line.discount,
+          'hsn': line.hsn,
+        });
+
+        // Apply updated stock and purchase price
+        if (line.productId != null) {
+          final prodRows = await txn.query('products', where: 'id = ?', whereArgs: [line.productId], limit: 1);
+          if (prodRows.isNotEmpty) {
+            final product = prodRows.first;
+            final stock = (product['stock'] as num?)?.toDouble() ?? 0;
+            final costAvg = (product['cost_average'] as int? ?? 0);
+            final oldStock = stock > 0 ? stock : 0.0;
+            final purchasePrice = (product['purchase_price'] as num?)?.toInt() ?? line.price;
+            final effectiveCostAvg = costAvg > 0 ? costAvg : purchasePrice;
+            final totalQty = oldStock + line.quantity;
+            final newAvg = totalQty > 0
+                ? ((effectiveCostAvg * oldStock + line.price * line.quantity) / totalQty).round()
+                : line.price;
+            final newStock = stock + line.quantity;
+
+            await txn.update('products', {
+              'stock': newStock,
+              'purchase_price': line.price,
+              'cost_average': newAvg,
+            }, where: 'id = ?', whereArgs: [line.productId]);
+
+            await txn.insert('stock_moves', {
+              'business_id': bizId,
+              'product_id': line.productId,
+              'change_qty': line.quantity,
+              'qty_after': newStock,
+              'move_type': 'purchase_order',
+              'ref_type': 'purchase_order',
+              'ref_id': order.id,
+              'date': order.date,
+            });
+          }
+        }
+      }
+    });
+    await _audit(bizId, action: 'update', entity: 'purchase_order', entityId: order.id!);
   }
 
   Future<int> upsertBankAccount(BankAccount account) async {
@@ -1224,6 +3402,13 @@ class Repository {
     return rows.map(BankAccount.fromMap).toList();
   }
 
+  Future<BankAccount?> getBankAccount(int id) async {
+    final db = await _database;
+    final rows = await db.query('bank_accounts', where: 'id = ? AND inactive = 0', whereArgs: [id], limit: 1);
+    if (rows.isEmpty) return null;
+    return BankAccount.fromMap(rows.first);
+  }
+
   Future<void> deleteBankAccount(int id) async {
     final db = await _database;
     await db.update('bank_accounts', {'inactive': 1}, where: 'id = ?', whereArgs: [id]);
@@ -1245,11 +3430,12 @@ class Repository {
 
     for (final acc in accounts) {
       final balRows = await db.rawQuery(
-        "SELECT COALESCE(SUM(debit - credit), 0) AS balance FROM ledger WHERE business_id = ? AND account = ?",
+        "SELECT COUNT(*) AS count, COALESCE(SUM(debit - credit), 0) AS balance FROM ledger WHERE business_id = ? AND account = ?",
         [businessId, 'bank:${acc.id}'],
       );
+      final count = balRows.isEmpty ? 0 : (balRows.first['count'] as num).toInt();
       var bal = balRows.isEmpty ? 0 : (balRows.first['balance'] as num).toInt();
-      if (bal == 0 && acc.openingBalance != 0) {
+      if (count == 0 && acc.openingBalance != 0) {
         bal = acc.openingBalance;
       }
       accountsWithBalance.add(BankAccountWithBalance(account: acc, currentBalance: bal));
@@ -1363,8 +3549,27 @@ class Repository {
     bool isBounce = false,
     String? reason,
   }) async {
+    int? resolvedPartyId = cheque.partyId;
+    if (resolvedPartyId == null || resolvedPartyId == 0) {
+      if (cheque.partyName != null && cheque.partyName!.trim().isNotEmpty) {
+        final table = cheque.partyType == 'supplier' ? 'suppliers' : 'customers';
+        final match = await db.query(
+          table,
+          where: 'business_id = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?))',
+          whereArgs: [bizId, cheque.partyName!.trim()],
+          limit: 1,
+        );
+        if (match.isNotEmpty) {
+          resolvedPartyId = match.first['id'] as int?;
+          await db.update('cheques', {'party_id': resolvedPartyId}, where: 'id = ?', whereArgs: [chequeId]);
+        }
+      }
+    }
+
     final bankAccount = cheque.bankAccountId != null ? 'bank:${cheque.bankAccountId}' : 'bank';
-    final partyAccount = cheque.partyType == 'supplier' ? 'supplier:${cheque.partyId ?? 0}' : 'customer:${cheque.partyId ?? 0}';
+    final partyAccount = cheque.partyType == 'supplier'
+        ? (resolvedPartyId != null && resolvedPartyId > 0 ? 'supplier:$resolvedPartyId' : 'supplier:0')
+        : (resolvedPartyId != null && resolvedPartyId > 0 ? 'customer:$resolvedPartyId' : 'customer:0');
     final date = cheque.clearingDate ?? cheque.date;
 
     if (isClear) {
@@ -1458,6 +3663,27 @@ class Repository {
     }
   }
 
+  Future<void> _enrichOrderLines(DatabaseExecutor db, List<InvoiceLine> lines) async {
+    for (final l in lines) {
+      if (l.taxable == 0 && l.price > 0) {
+        l.taxable = (l.price * l.quantity).round() - l.discount;
+      }
+      if (l.productId != null && (l.hsn == null || l.unit == null || l.gstRate == 0)) {
+        final pRows = await db.query('products', columns: ['hsn', 'unit', 'gst_rate'], where: 'id = ?', whereArgs: [l.productId], limit: 1);
+        if (pRows.isNotEmpty) {
+          l.hsn ??= pRows.first['hsn'] as String?;
+          l.unit ??= pRows.first['unit'] as String?;
+          if (l.gstRate == 0 && (pRows.first['gst_rate'] as num?) != null) {
+            l.gstRate = (pRows.first['gst_rate'] as num).toInt();
+          }
+        }
+      }
+      if (l.tax == 0 && l.gstRate > 0) {
+        l.tax = (l.taxable * (l.gstRate / 100)).round();
+      }
+    }
+  }
+
   Future<SalesOrder?> salesOrder(int businessId, int id) async {
     final db = await _database;
     final rows = await db.query('sales_orders',
@@ -1467,6 +3693,7 @@ class Repository {
     final items = await db.query('sales_order_items',
         where: 'order_id = ?', whereArgs: [id], orderBy: 'id ASC');
     order.lines = items.map(InvoiceLine.fromMap).toList();
+    await _enrichOrderLines(db, order.lines);
     return order;
   }
 
@@ -1479,7 +3706,79 @@ class Repository {
     final items = await db.query('purchase_order_items',
         where: 'order_id = ?', whereArgs: [id], orderBy: 'id ASC');
     po.lines = items.map(InvoiceLine.fromMap).toList();
+    await _enrichOrderLines(db, po.lines);
     return po;
+  }
+
+  Future<List<SalesOrder>> salesOrders(int businessId) async {
+    final db = await _database;
+    final rows = await db.query('sales_orders',
+        where: 'business_id = ?', whereArgs: [businessId],
+        orderBy: 'date DESC, id DESC');
+    final orders = rows.map(SalesOrder.fromMap).toList();
+    for (final o in orders) {
+      if (o.id != null) {
+        final items = await db.query('sales_order_items',
+            where: 'order_id = ?', whereArgs: [o.id], orderBy: 'id ASC');
+        o.lines = items.map(InvoiceLine.fromMap).toList();
+        await _enrichOrderLines(db, o.lines);
+      }
+    }
+    return orders;
+  }
+
+  Future<void> deleteSalesOrder(int businessId, int orderId) async {
+    final db = await _database;
+    await db.transaction((txn) async {
+      await txn.delete('sales_order_items', where: 'order_id = ?', whereArgs: [orderId]);
+      await txn.delete('sales_orders', where: 'business_id = ? AND id = ?', whereArgs: [businessId, orderId]);
+    });
+    await _audit(businessId, action: 'delete', entity: 'sales_order', entityId: orderId);
+  }
+
+  Future<List<PurchaseOrder>> purchaseOrders(int businessId) async {
+    final db = await _database;
+    final rows = await db.query('purchase_orders',
+        where: 'business_id = ?', whereArgs: [businessId],
+        orderBy: 'date DESC, id DESC');
+    final orders = rows.map(PurchaseOrder.fromMap).toList();
+    for (final o in orders) {
+      if (o.id != null) {
+        final items = await db.query('purchase_order_items',
+            where: 'order_id = ?', whereArgs: [o.id], orderBy: 'id ASC');
+        o.lines = items.map(InvoiceLine.fromMap).toList();
+        await _enrichOrderLines(db, o.lines);
+      }
+    }
+    return orders;
+  }
+
+  Future<void> deletePurchaseOrder(int businessId, int orderId) async {
+    final db = await _database;
+    await db.transaction((txn) async {
+      // Revert stock moves for this PO
+      final prevMoves = await txn.query('stock_moves',
+          where: "business_id = ? AND ref_type = 'purchase_order' AND ref_id = ?",
+          whereArgs: [businessId, orderId]);
+      for (final m in prevMoves) {
+        final pid = m['product_id'] as int?;
+        final change = (m['change_qty'] as num?)?.toDouble() ?? 0.0;
+        if (pid != null && change > 0) {
+          final pRows = await txn.query('products', where: 'id = ?', whereArgs: [pid], limit: 1);
+          if (pRows.isNotEmpty) {
+            final curStock = (pRows.first['stock'] as num?)?.toDouble() ?? 0.0;
+            await txn.update('products', {'stock': curStock - change}, where: 'id = ?', whereArgs: [pid]);
+          }
+        }
+      }
+      await txn.delete('stock_moves',
+          where: "business_id = ? AND ref_type = 'purchase_order' AND ref_id = ?",
+          whereArgs: [businessId, orderId]);
+
+      await txn.delete('purchase_order_items', where: 'order_id = ?', whereArgs: [orderId]);
+      await txn.delete('purchase_orders', where: 'business_id = ? AND id = ?', whereArgs: [businessId, orderId]);
+    });
+    await _audit(businessId, action: 'delete', entity: 'purchase_order', entityId: orderId);
   }
 
   Future<DeliveryChallan?> deliveryChallan(int businessId, int id) async {
@@ -1490,14 +3789,87 @@ class Repository {
     final dc = DeliveryChallan.fromMap(rows.first);
     final items = await db.query('delivery_challan_items',
         where: 'challan_id = ?', whereArgs: [id], orderBy: 'id ASC');
-    dc.lines = items.map(InvoiceLine.fromMap).toList();
+    dc.lines = items.map((m) => InvoiceLine(
+      productId: m['product_id'] as int?,
+      name: m['name'] as String? ?? '',
+      quantity: (m['quantity'] as num?)?.toDouble() ?? 1,
+      price: (m['price'] as num?)?.toInt() ?? 0,
+      unit: m['unit'] as String?,
+    )).toList();
     return dc;
   }
 
+  Future<List<DeliveryChallan>> deliveryChallansForInvoice(int businessId, int invoiceId) async {
+    final db = await _database;
+    final rows = await db.query('delivery_challans',
+        where: 'business_id = ? AND invoice_id = ?',
+        whereArgs: [businessId, invoiceId],
+        orderBy: 'id DESC');
+    final list = <DeliveryChallan>[];
+    for (final row in rows) {
+      final dc = DeliveryChallan.fromMap(row);
+      final items = await db.query('delivery_challan_items',
+          where: 'challan_id = ?', whereArgs: [dc.id], orderBy: 'id ASC');
+      dc.lines = items.map((m) => InvoiceLine(
+        productId: m['product_id'] as int?,
+        name: m['name'] as String? ?? '',
+        quantity: (m['quantity'] as num?)?.toDouble() ?? 1,
+        price: (m['price'] as num?)?.toInt() ?? 0,
+        unit: m['unit'] as String?,
+      )).toList();
+      list.add(dc);
+    }
+    return list;
+  }
+
+  Future<List<DeliveryChallan>> allDeliveryChallans(int businessId) async {
+    final db = await _database;
+    final rows = await db.query('delivery_challans',
+        where: 'business_id = ?', whereArgs: [businessId], orderBy: 'date DESC, id DESC');
+    final list = <DeliveryChallan>[];
+    for (final row in rows) {
+      final dc = DeliveryChallan.fromMap(row);
+      final items = await db.query('delivery_challan_items',
+          where: 'challan_id = ?', whereArgs: [dc.id], orderBy: 'id ASC');
+      dc.lines = items.map((m) => InvoiceLine(
+        productId: m['product_id'] as int?,
+        name: m['name'] as String? ?? '',
+        quantity: (m['quantity'] as num?)?.toDouble() ?? 1,
+        price: (m['price'] as num?)?.toInt() ?? 0,
+        unit: m['unit'] as String?,
+      )).toList();
+      list.add(dc);
+    }
+    return list;
+  }
+
+  Future<void> deleteDeliveryChallan(int businessId, int id) async {
+    final db = await _database;
+    await db.transaction((txn) async {
+      await txn.delete('delivery_challan_items', where: 'challan_id = ?', whereArgs: [id]);
+      await txn.delete('delivery_challans', where: 'business_id = ? AND id = ?', whereArgs: [businessId, id]);
+    });
+    await _audit(businessId, action: 'delete', entity: 'delivery_challan', entityId: id);
+  }
+
+  Future<List<SalesOrder>> allSalesOrders(int businessId) async {
+    final db = await _database;
+    final rows = await db.query('sales_orders', where: 'business_id = ?', whereArgs: [businessId], orderBy: 'date DESC, id DESC');
+    return rows.map(SalesOrder.fromMap).toList();
+  }
+
+  Future<List<PurchaseOrder>> allPurchaseOrders(int businessId) async {
+    final db = await _database;
+    final rows = await db.query('purchase_orders', where: 'business_id = ?', whereArgs: [businessId], orderBy: 'date DESC, id DESC');
+    return rows.map(PurchaseOrder.fromMap).toList();
+  }
+
   Future<int> convertQuotationToInvoice(int quotationId, {String? invoiceNumber}) async {
+    final db = await _database;
     final bizId = session.businessId!;
     final q = await quotation(bizId, quotationId);
     if (q == null) throw StateError('Quotation not found');
+    if (q.status == 'Converted') throw StateError('Quotation has already been converted to an invoice.');
     final biz = await getBusiness(bizId);
     if (biz == null) throw StateError('Business not found');
 
@@ -1525,19 +3897,52 @@ class Repository {
       customerState: cust?.state,
     );
 
+    if (cust != null && cust.creditLimit > 0) {
+      final curBal = await customerBalance(bizId, cust.id!);
+      final newTotal = curBal + quoteResult.total.paise;
+      if (newTotal > cust.creditLimit) {
+        throw StateError('Cannot convert: Customer credit limit of ₹${cust.creditLimit ~/ 100} exceeded (Outstanding: ₹${curBal ~/ 100}, Invoice: ₹${quoteResult.total.paise ~/ 100}).');
+      }
+    }
+
+    final invoiceLines = <InvoiceLine>[];
+    for (final l in q.lines) {
+      String? hsn = l.hsn;
+      if (hsn == null && l.productId != null) {
+        final pRows = await db.query('products', where: 'id = ?', whereArgs: [l.productId], limit: 1);
+        if (pRows.isNotEmpty) {
+          hsn = pRows.first['hsn'] as String?;
+        }
+      }
+      final lineTaxable = l.taxable > 0 ? l.taxable : (l.price * l.quantity).round();
+      final lineTax = l.tax > 0 ? l.tax : (lineTaxable * l.gstRate / 100).round();
+      invoiceLines.add(l.copyWith(
+        hsn: hsn,
+        taxable: lineTaxable,
+        tax: lineTax,
+      ));
+    }
+
     final invoiceId = await finalizeSale(
       businessId: bizId,
       number: number,
       customerId: q.customerId,
       customerName: q.customerName ?? 'Walk-in',
+      billingAddress: cust?.billingAddress ?? cust?.address,
+      customerPhone: cust?.phone,
+      customerGstin: cust?.gstin,
       date: todayIso(),
       dueDate: cust != null && cust.paymentTermsDays > 0
           ? isoDate(DateTime.now().add(Duration(days: cust.paymentTermsDays)))
           : null,
       gstType: quoteResult.intraState ? 'intra' : 'inter',
       quote: quoteResult,
-      lines: q.lines,
+      lines: invoiceLines,
       amountPaid: 0,
+      shipToName: cust?.name,
+      shipToAddress: cust?.shippingAddress ?? cust?.billingAddress ?? cust?.address,
+      shipToState: cust?.state,
+      shipToPincode: cust?.pin,
       notes: 'Converted from Quotation ${q.number}',
     );
 
@@ -1550,6 +3955,7 @@ class Repository {
     final bizId = session.businessId!;
     final so = await salesOrder(bizId, orderId);
     if (so == null) throw StateError('Sales order not found');
+    if (so.status == 'Converted') throw StateError('Sales order has already been converted to an invoice.');
     final biz = await getBusiness(bizId);
     if (biz == null) throw StateError('Business not found');
 
@@ -1565,12 +3971,16 @@ class Repository {
 
     for (final l in so.lines) {
       int gstRate = 0;
+      String? hsn = l.hsn;
       if (l.productId != null) {
         final pRows = await db.query('products', where: 'id = ?', whereArgs: [l.productId], limit: 1);
         if (pRows.isNotEmpty) {
           gstRate = (pRows.first['gst_rate'] as num?)?.toInt() ?? 0;
+          hsn = pRows.first['hsn'] as String? ?? hsn;
         }
       }
+      final lineTaxable = (l.price * l.quantity).round();
+      final lineTax = (lineTaxable * gstRate / 100).round();
       lineInputs.add(LineCalcInput(
         quantity: l.quantity,
         price: l.price,
@@ -1582,7 +3992,10 @@ class Repository {
         quantity: l.quantity,
         price: l.price,
         gstRate: gstRate,
-        taxable: (l.price * l.quantity).round(),
+        taxable: lineTaxable,
+        tax: lineTax,
+        hsn: hsn,
+        unit: l.unit,
       ));
     }
 
@@ -1595,11 +4008,22 @@ class Repository {
       customerState: cust?.state,
     );
 
+    if (cust != null && cust.creditLimit > 0) {
+      final curBal = await customerBalance(bizId, cust.id!);
+      final newTotal = curBal + quoteResult.total.paise;
+      if (newTotal > cust.creditLimit) {
+        throw StateError('Cannot convert: Customer credit limit of ₹${cust.creditLimit ~/ 100} exceeded (Outstanding: ₹${curBal ~/ 100}, Invoice: ₹${quoteResult.total.paise ~/ 100}).');
+      }
+    }
+
     final invoiceId = await finalizeSale(
       businessId: bizId,
       number: number,
       customerId: so.customerId,
       customerName: so.customerName ?? 'Walk-in',
+      billingAddress: cust?.billingAddress ?? cust?.address,
+      customerPhone: cust?.phone,
+      customerGstin: cust?.gstin,
       date: todayIso(),
       dueDate: so.dueDate ?? (cust != null && cust.paymentTermsDays > 0
           ? isoDate(DateTime.now().add(Duration(days: cust.paymentTermsDays)))
@@ -1608,6 +4032,10 @@ class Repository {
       quote: quoteResult,
       lines: invoiceLines,
       amountPaid: 0,
+      shipToName: so.customerName ?? cust?.name,
+      shipToAddress: cust?.shippingAddress ?? cust?.billingAddress ?? cust?.address,
+      shipToState: cust?.state,
+      shipToPincode: cust?.pin,
       notes: 'Converted from Sales Order ${so.number}',
     );
 
@@ -1624,6 +4052,7 @@ class Repository {
     final bizId = session.businessId!;
     final dc = await deliveryChallan(bizId, challanId);
     if (dc == null) throw StateError('Delivery challan not found');
+    if (dc.status == 'Converted') throw StateError('Delivery challan has already been converted to an invoice.');
     final biz = await getBusiness(bizId);
     if (biz == null) throw StateError('Business not found');
 
@@ -1640,6 +4069,7 @@ class Repository {
     for (final l in dc.lines) {
       int price = l.price;
       int gstRate = 0;
+      String? hsn = l.hsn;
       if (l.productId != null) {
         final pRows = await db.query('products', where: 'id = ?', whereArgs: [l.productId], limit: 1);
         if (pRows.isNotEmpty) {
@@ -1647,8 +4077,11 @@ class Repository {
             price = (pRows.first['sale_price'] as num?)?.toInt() ?? 0;
           }
           gstRate = (pRows.first['gst_rate'] as num?)?.toInt() ?? 0;
+          hsn = pRows.first['hsn'] as String? ?? hsn;
         }
       }
+      final lineTaxable = (price * l.quantity).round();
+      final lineTax = (lineTaxable * gstRate / 100).round();
       lineInputs.add(LineCalcInput(
         quantity: l.quantity,
         price: price,
@@ -1660,7 +4093,10 @@ class Repository {
         quantity: l.quantity,
         price: price,
         gstRate: gstRate,
-        taxable: (price * l.quantity).round(),
+        taxable: lineTaxable,
+        tax: lineTax,
+        hsn: hsn,
+        unit: l.unit,
       ));
     }
 
@@ -1673,11 +4109,22 @@ class Repository {
       customerState: cust?.state,
     );
 
+    if (cust != null && cust.creditLimit > 0) {
+      final curBal = await customerBalance(bizId, cust.id!);
+      final newTotal = curBal + quoteResult.total.paise;
+      if (newTotal > cust.creditLimit) {
+        throw StateError('Cannot convert: Customer credit limit of ₹${cust.creditLimit ~/ 100} exceeded (Outstanding: ₹${curBal ~/ 100}, Invoice: ₹${quoteResult.total.paise ~/ 100}).');
+      }
+    }
+
     final invoiceId = await finalizeSale(
       businessId: bizId,
       number: number,
       customerId: dc.customerId,
       customerName: dc.customerName ?? 'Walk-in',
+      billingAddress: cust?.billingAddress ?? cust?.address,
+      customerPhone: cust?.phone,
+      customerGstin: cust?.gstin,
       date: todayIso(),
       dueDate: cust != null && cust.paymentTermsDays > 0
           ? isoDate(DateTime.now().add(Duration(days: cust.paymentTermsDays)))
@@ -1686,6 +4133,11 @@ class Repository {
       quote: quoteResult,
       lines: invoiceLines,
       amountPaid: 0,
+      shipToName: dc.customerName ?? cust?.name,
+      shipToAddress: dc.address ?? cust?.shippingAddress ?? cust?.billingAddress ?? cust?.address,
+      shipToState: cust?.state,
+      shipToPincode: cust?.pin,
+      vehicleNumber: dc.vehicleNo,
       notes: 'Converted from Delivery Challan ${dc.number}',
     );
 
@@ -1722,6 +4174,7 @@ class Repository {
       items: items,
       amountPaid: 0,
       notes: 'Converted from Purchase Order ${po.number}',
+      isConvertedFromPO: true,
     );
 
     await db.update('purchase_orders', {
@@ -1928,6 +4381,12 @@ class Repository {
     return rows.isEmpty ? 0 : (rows.first['s'] as int);
   }
 
+  Future<int> customerBalance(int businessId, int customerId) =>
+      partyBalance(businessId, 'customer', customerId);
+
+  Future<int> supplierBalance(int businessId, int supplierId) =>
+      partyBalance(businessId, 'supplier', supplierId);
+
   Future<List<LedgerEntry>> partyLedger(int businessId, String partyType, int partyId) async {
     final db = await _database;
     final suffix = partyType == 'customer' ? 'customer:$partyId' : 'supplier:$partyId';
@@ -1980,11 +4439,47 @@ class Repository {
     return rows.map(StockMove.fromMap).toList();
   }
 
-  Future<List<AuditEntry>> auditLog(int businessId) async {
+  Future<List<AuditEntry>> auditLog(
+    int businessId, {
+    String? entity,
+    int? entityId,
+    String? action,
+    String? startDate,
+    String? endDate,
+    int limit = 500,
+  }) async {
     final db = await _database;
-    final rows = await db.query('audit_log',
-        where: 'business_id = ?', whereArgs: [businessId],
-        orderBy: 'id DESC', limit: 200);
+    final where = <String>['business_id = ?'];
+    final args = <Object?>[businessId];
+
+    if (entity != null && entity.trim().isNotEmpty && entity != 'all') {
+      where.add('LOWER(entity) = ?');
+      args.add(entity.trim().toLowerCase());
+    }
+    if (entityId != null) {
+      where.add('entity_id = ?');
+      args.add(entityId);
+    }
+    if (action != null && action.trim().isNotEmpty && action != 'all') {
+      where.add('LOWER(action) = ?');
+      args.add(action.trim().toLowerCase());
+    }
+    if (startDate != null && startDate.isNotEmpty) {
+      where.add('timestamp >= ?');
+      args.add(startDate);
+    }
+    if (endDate != null && endDate.isNotEmpty) {
+      where.add('timestamp <= ?');
+      args.add(endDate);
+    }
+
+    final rows = await db.query(
+      'audit_log',
+      where: where.join(' AND '),
+      whereArgs: args,
+      orderBy: 'id DESC',
+      limit: limit,
+    );
     return rows.map(AuditEntry.fromMap).toList();
   }
 
@@ -2030,72 +4525,90 @@ class Repository {
     }, where: 'id = ?', whereArgs: [id]);
   }
 
-  Future<void> bounceCheque(int paymentId) async {
+  Future<int> resetFailedSyncRecords() async {
     final db = await _database;
-    final bizId = session.businessId!;
-    await db.transaction((txn) async {
-      final rows = await txn.query('payments', where: 'id = ?', whereArgs: [paymentId], limit: 1);
-      if (rows.isEmpty) return;
-      final p = Payment.fromMap(rows.first);
-      if (p.status == 'Bounced') return;
+    return await db.update('sync_queue', {
+      'status': 'pending',
+      'attempts': 0,
+      'last_error': null,
+    }, where: "status != 'synced'");
+  }
 
-      await txn.update('payments', {'status': 'Bounced'}, where: 'id = ?', whereArgs: [paymentId]);
+  Future<String?> resolveSyncPayload(String entity, int entityId) async {
+    final db = await _database;
+    switch (entity.toLowerCase()) {
+      case 'business':
+      case 'businesses':
+        final rows = await db.query('businesses', where: 'id = ?', whereArgs: [entityId], limit: 1);
+        if (rows.isEmpty) return null;
+        return jsonEncode(rows.first);
 
-      // Reverse ledger
-      final account = p.mode == 'Cash' ? 'cash' : 'bank';
-      final isCustomer = p.partyType == 'customer';
-      final partyAccount = isCustomer ? 'customer:${p.partyId}' : 'supplier:${p.partyId}';
+      case 'invoice':
+      case 'invoices':
+        final rows = await db.query('invoices', where: 'id = ?', whereArgs: [entityId], limit: 1);
+        if (rows.isEmpty) return null;
+        final inv = Map<String, dynamic>.from(rows.first);
+        final itemRows = await db.query('invoice_items', where: 'invoice_id = ?', whereArgs: [entityId]);
+        inv['items'] = itemRows.map((it) => Map<String, dynamic>.from(it)).toList();
+        return jsonEncode(inv);
 
-      // If it was Payment In (Customer paid us)
-      // Original: Dr Bank, Cr Customer
-      // Reverse: Dr Customer, Cr Bank
-      if (isCustomer) {
-        await txn.insert('ledger', {
-          'business_id': bizId,
-          'date': todayIso(),
-          'account': account,
-          'debit': 0,
-          'credit': p.amount,
-          'note': 'Cheque Bounced (Reversal) - ${p.reference ?? ''}',
-          'ref_type': 'payment',
-          'ref_id': paymentId,
-        });
-        await txn.insert('ledger', {
-          'business_id': bizId,
-          'date': todayIso(),
-          'account': partyAccount,
-          'debit': p.amount,
-          'credit': 0,
-          'note': 'Cheque Bounced (Reversal) - ${p.reference ?? ''}',
-          'ref_type': 'payment',
-          'ref_id': paymentId,
-        });
-      } else {
-        // If it was Payment Out (We paid supplier)
-        // Original: Dr Supplier, Cr Bank
-        // Reverse: Dr Bank, Cr Supplier
-        await txn.insert('ledger', {
-          'business_id': bizId,
-          'date': todayIso(),
-          'account': account,
-          'debit': p.amount,
-          'credit': 0,
-          'note': 'Cheque Bounced (Reversal) - ${p.reference ?? ''}',
-          'ref_type': 'payment',
-          'ref_id': paymentId,
-        });
-        await txn.insert('ledger', {
-          'business_id': bizId,
-          'date': todayIso(),
-          'account': partyAccount,
-          'debit': 0,
-          'credit': p.amount,
-          'note': 'Cheque Bounced (Reversal) - ${p.reference ?? ''}',
-          'ref_type': 'payment',
-          'ref_id': paymentId,
-        });
-      }
-    });
+      case 'payment':
+      case 'payments':
+        final rows = await db.query('payments', where: 'id = ?', whereArgs: [entityId], limit: 1);
+        if (rows.isEmpty) return null;
+        return jsonEncode(rows.first);
+
+      case 'expense':
+      case 'expenses':
+        final rows = await db.query('expenses', where: 'id = ?', whereArgs: [entityId], limit: 1);
+        if (rows.isEmpty) return null;
+        return jsonEncode(rows.first);
+
+      case 'product':
+      case 'products':
+        final rows = await db.query('products', where: 'id = ?', whereArgs: [entityId], limit: 1);
+        if (rows.isEmpty) return null;
+        return jsonEncode(rows.first);
+
+      case 'customer':
+      case 'customers':
+        final rows = await db.query('customers', where: 'id = ?', whereArgs: [entityId], limit: 1);
+        if (rows.isEmpty) return null;
+        return jsonEncode(rows.first);
+
+      case 'supplier':
+      case 'suppliers':
+        final rows = await db.query('suppliers', where: 'id = ?', whereArgs: [entityId], limit: 1);
+        if (rows.isEmpty) return null;
+        return jsonEncode(rows.first);
+
+      case 'stock_move':
+      case 'stock_moves':
+        final rows = await db.query('stock_moves', where: 'id = ?', whereArgs: [entityId], limit: 1);
+        if (rows.isEmpty) return null;
+        return jsonEncode(rows.first);
+
+      case 'cheque':
+      case 'cheques':
+        final rows = await db.query('cheques', where: 'id = ?', whereArgs: [entityId], limit: 1);
+        if (rows.isEmpty) return null;
+        return jsonEncode(rows.first);
+
+      case 'purchase':
+      case 'purchases':
+        final rows = await db.query('expenses', where: 'id = ?', whereArgs: [entityId], limit: 1);
+        if (rows.isEmpty) return null;
+        return jsonEncode(rows.first);
+
+      case 'staff':
+      case 'staff_members':
+        final rows = await db.query('staff_members', where: 'id = ?', whereArgs: [entityId], limit: 1);
+        if (rows.isEmpty) return null;
+        return jsonEncode(rows.first);
+
+      default:
+        return null;
+    }
   }
 
   Future<void> reconcileRemoteChange(Map<String, dynamic> change) async {
@@ -2135,9 +4648,7 @@ class Repository {
           'billing_address': data['billingAddress'] ?? data['billing_address'],
           'city': data['city'] as String?,
           'state': data['state'] as String?,
-          'opening_balance': (data['openingBalance'] ?? data['opening_balance'] ?? 0) is num
-              ? ((data['openingBalance'] ?? data['opening_balance'] ?? 0) as num).toInt()
-              : 0,
+          'opening_balance': _safeInt(data['openingBalance'] ?? data['opening_balance']) ?? 0,
         };
         if (existing.isNotEmpty) {
           await db.update('customers', map,
@@ -2160,30 +4671,264 @@ class Repository {
           whereArgs: [bizId, sku ?? '', barcode ?? '', name],
           limit: 1,
         );
-        final map = {
+        final remoteStock = _safeDouble(data['stock']) ?? 0.0;
+        final map = <String, Object?>{
           'business_id': bizId,
           'name': name,
           'sku': sku,
           'barcode': barcode,
           'category': data['category'] as String?,
           'unit': data['unit'] as String? ?? 'pc',
-          'sale_price': (data['salePrice'] ?? data['sale_price'] ?? 0) is num
-              ? ((data['salePrice'] ?? data['sale_price'] ?? 0) as num).toInt()
-              : 0,
-          'purchase_price': (data['purchasePrice'] ?? data['purchase_price'] ?? 0) is num
-              ? ((data['purchasePrice'] ?? data['purchase_price'] ?? 0) as num).toInt()
-              : 0,
-          'stock': ((data['stock'] as num?)?.toDouble() ?? 0).round(),
-          'gst_rate': (data['gstRate'] ?? data['gst_rate'] ?? 0) is num
-              ? ((data['gstRate'] ?? data['gst_rate'] ?? 0) as num).toInt()
-              : 0,
+          'sale_price': _safeInt(data['salePrice'] ?? data['sale_price']) ?? 0,
+          'purchase_price': _safeInt(data['purchasePrice'] ?? data['purchase_price']) ?? 0,
+          'stock': remoteStock,
+          'gst_rate': _safeInt(data['gstRate'] ?? data['gst_rate']) ?? 0,
         };
         if (existing.isNotEmpty) {
+          final existingId = existing.first['id'] as int;
+          final currentStock = (existing.first['stock'] as num?)?.toDouble() ?? 0.0;
+          final pendingLocal = await db.rawQuery(
+            "SELECT COUNT(*) as c FROM sync_queue WHERE business_id = ? AND status = 'pending' AND ((entity = 'product' AND entity_id = ?) OR entity = 'invoice' OR entity = 'stock_move')",
+            [bizId, existingId],
+          );
+          final hasPending = (pendingLocal.first['c'] as int? ?? 0) > 0;
+          if (hasPending) {
+            // Keep local stock; do not revert to older remote snapshot while local changes are pending
+            map['stock'] = currentStock;
+          } else {
+            final delta = remoteStock - currentStock;
+            if (delta.abs() > 0.0001) {
+              await db.insert('stock_moves', {
+                'business_id': bizId,
+                'product_id': existingId,
+                'change_qty': delta,
+                'qty_after': remoteStock,
+                'move_type': 'cloud_delta',
+                'ref_type': 'sync',
+                'date': todayIso(),
+              });
+            }
+          }
           await db.update('products', map,
-              where: 'id = ?', whereArgs: [existing.first['id']]);
+              where: 'id = ?', whereArgs: [existingId]);
         } else {
-          await db.insert('products', map);
+          final prodId = await db.insert('products', map);
+          if (remoteStock != 0) {
+            await db.insert('stock_moves', {
+              'business_id': bizId,
+              'product_id': prodId,
+              'change_qty': remoteStock,
+              'qty_after': remoteStock,
+              'move_type': 'opening',
+              'ref_type': 'sync',
+              'date': todayIso(),
+            });
+          }
         }
+        break;
+
+      case 'stock_move':
+      case 'stock_moves':
+        final prodId = _safeInt(data['product_id'] ?? data['productId']);
+        final changeQty = _safeDouble(data['change_qty'] ?? data['changeQty']) ?? 0.0;
+        if (prodId != null) {
+          final prodRows = await db.query('products', where: 'id = ? AND business_id = ?', whereArgs: [prodId, bizId], limit: 1);
+          if (prodRows.isNotEmpty) {
+            final current = (prodRows.first['stock'] as num?)?.toDouble() ?? 0.0;
+            final updated = current + changeQty;
+            await db.update('products', {'stock': updated}, where: 'id = ?', whereArgs: [prodId]);
+            await db.insert('stock_moves', {
+              'business_id': bizId,
+              'product_id': prodId,
+              'change_qty': changeQty,
+              'qty_after': updated,
+              'move_type': data['move_type'] ?? data['moveType'] ?? 'cloud_delta',
+              'ref_type': data['ref_type'] ?? data['refType'] ?? 'sync',
+              'ref_id': data['ref_id'] ?? data['refId'],
+              'date': data['date'] ?? todayIso(),
+            });
+          }
+        }
+        break;
+
+      case 'invoice':
+      case 'invoices':
+        final number = data['number'] as String? ?? '';
+        if (number.isEmpty) return;
+        final existingInv = await db.query(
+          'invoices',
+          where: 'business_id = ? AND number = ?',
+          whereArgs: [bizId, number],
+          limit: 1,
+        );
+
+        final total = _safeInt(data['total']) ?? 0;
+        final amountPaid = _safeInt(data['amount_paid'] ?? data['amountPaid']) ?? 0;
+        final status = data['status'] as String? ?? resolveInvoiceStatus(total: total, amountPaid: amountPaid);
+        final invMap = {
+          'business_id': bizId,
+          'number': number,
+          'customer_id': _safeInt(data['customer_id'] ?? data['customerId']),
+          'customer_name': data['customer_name'] ?? data['customerName'] ?? 'Walk-in Customer',
+          'date': data['date'] as String? ?? todayIso(),
+          'due_date': data['due_date'] ?? data['dueDate'],
+          'gst_type': data['gst_type'] ?? data['gstType'] ?? 'gst',
+          'subtotal': _safeInt(data['subtotal']) ?? 0,
+          'discount': _safeInt(data['discount']) ?? 0,
+          'taxable': _safeInt(data['taxable']) ?? 0,
+          'cgst': _safeInt(data['cgst']) ?? 0,
+          'sgst': _safeInt(data['sgst']) ?? 0,
+          'igst': _safeInt(data['igst']) ?? 0,
+          'cess': _safeInt(data['cess']) ?? 0,
+          'round_off': _safeInt(data['round_off'] ?? data['roundOff']) ?? 0,
+          'total': total,
+          'amount_paid': amountPaid,
+          'payment_mode': data['payment_mode'] ?? data['paymentMode'] ?? 'Cash',
+          'status': status,
+          'notes': data['notes'] as String?,
+        };
+
+        int targetInvId;
+        if (existingInv.isNotEmpty) {
+          targetInvId = existingInv.first['id'] as int;
+          await db.insert('audit_log', {
+            'business_id': bizId,
+            'actor': 'cloud_sync',
+            'action': 'CONFLICT_RECONCILE',
+            'entity': 'invoice',
+            'entity_id': targetInvId,
+            'before': jsonEncode(existingInv.first),
+            'after': jsonEncode(data),
+            'timestamp': timestampNow(),
+          });
+          await db.update('invoices', invMap, where: 'id = ?', whereArgs: [targetInvId]);
+        } else {
+          targetInvId = await db.insert('invoices', invMap);
+        }
+
+        final rawItems = data['items'];
+        if (rawItems is List && rawItems.isNotEmpty) {
+          await db.delete('invoice_items', where: 'invoice_id = ?', whereArgs: [targetInvId]);
+          for (final raw in rawItems) {
+            if (raw is Map) {
+              await db.insert('invoice_items', {
+                'invoice_id': targetInvId,
+                'product_id': _safeInt(raw['product_id'] ?? raw['productId']),
+                'name': raw['name'] as String? ?? 'Item',
+                'hsn': raw['hsn'] as String?,
+                'gst_rate': _safeInt(raw['gst_rate'] ?? raw['gstRate']) ?? 0,
+                'quantity': _safeDouble(raw['quantity']) ?? 1.0,
+                'price': _safeInt(raw['price']) ?? 0,
+                'discount': _safeInt(raw['discount']) ?? 0,
+                'taxable': _safeInt(raw['taxable']) ?? 0,
+                'tax': _safeInt(raw['tax']) ?? 0,
+              });
+            }
+          }
+        }
+        break;
+
+      case 'payment':
+      case 'payments':
+        final amount = _safeInt(data['amount']) ?? 0;
+        final date = data['date'] as String? ?? todayIso();
+        final mode = data['mode'] as String? ?? 'Cash';
+        final partyType = data['party_type'] ?? data['partyType'] ?? 'customer';
+        final partyId = _safeInt(data['party_id'] ?? data['partyId']) ?? 0;
+        final partyName = data['party_name'] ?? data['partyName'] as String?;
+        final invNumber = data['invoice_number'] ?? data['invoiceNumber'] as String?;
+        final type = data['type'] as String? ?? 'in';
+        final isIn = type == 'in';
+
+        final paymentId = await db.insert('payments', {
+          'business_id': bizId,
+          'party_type': partyType,
+          'party_id': partyId,
+          'party_name': partyName,
+          'invoice_id': _safeInt(data['invoice_id'] ?? data['invoiceId']),
+          'invoice_number': invNumber,
+          'amount': amount,
+          'mode': mode,
+          'date': date,
+          'reference': data['reference'] ?? 'cloud_sync',
+          'type': type,
+          'notes': data['notes'] as String?,
+        });
+
+        final cashAccount = mode == 'Cash' ? 'cash' : 'bank';
+        await db.insert('ledger', {
+          'business_id': bizId,
+          'date': date,
+          'account': cashAccount,
+          'debit': isIn ? amount : 0,
+          'credit': isIn ? 0 : amount,
+          'ref_type': 'payment',
+          'ref_id': paymentId,
+          'note': 'Remote Payment Sync',
+        });
+        await db.insert('ledger', {
+          'business_id': bizId,
+          'date': date,
+          'account': '$partyType:$partyId',
+          'debit': isIn ? 0 : amount,
+          'credit': isIn ? amount : 0,
+          'ref_type': 'payment',
+          'ref_id': paymentId,
+          'note': 'Remote Payment Sync',
+        });
+
+        if (invNumber != null && invNumber.isNotEmpty && amount > 0) {
+          final invRows = await db.query(
+            'invoices',
+            where: 'business_id = ? AND number = ?',
+            whereArgs: [bizId, invNumber],
+            limit: 1,
+          );
+          if (invRows.isNotEmpty) {
+            final inv = invRows.first;
+            final invTotal = inv['total'] as int? ?? 0;
+            final currentPaid = inv['amount_paid'] as int? ?? 0;
+            final newPaid = currentPaid + amount;
+            await db.update('invoices', {
+              'amount_paid': newPaid,
+              'status': resolveInvoiceStatus(total: invTotal, amountPaid: newPaid),
+            }, where: 'id = ?', whereArgs: [inv['id']]);
+          }
+        }
+        break;
+
+      case 'purchase':
+      case 'purchases':
+      case 'expense':
+      case 'expenses':
+        final isPurchase = entity.startsWith('purchase');
+        final cat = data['category'] as String? ?? (isPurchase ? 'Purchase' : 'General');
+        final amt = _safeInt(data['amount']) ?? 0;
+        final expDate = data['date'] as String? ?? todayIso();
+        final expMode = data['mode'] as String? ?? (isPurchase ? 'Credit' : 'Cash');
+        final desc = data['description'] as String?;
+        final vend = data['vendor'] as String?;
+
+        final expId = await db.insert('expenses', {
+          'business_id': bizId,
+          'category': cat,
+          'amount': amt,
+          'mode': expMode,
+          'date': expDate,
+          'description': desc,
+          'vendor': vend,
+        });
+
+        await db.insert('ledger', {
+          'business_id': bizId,
+          'date': expDate,
+          'account': expMode == 'Cash' ? 'cash' : 'bank',
+          'debit': 0,
+          'credit': amt,
+          'ref_type': isPurchase ? 'purchase' : 'expense',
+          'ref_id': expId,
+          'note': desc ?? '$cat ($expMode)',
+        });
         break;
 
       case 'supplier':
@@ -2204,9 +4949,7 @@ class Repository {
           'email': data['email'] as String?,
           'gstin': data['gstin'] as String?,
           'address': data['address'] as String?,
-          'opening_balance': (data['openingBalance'] ?? data['opening_balance'] ?? 0) is num
-              ? ((data['openingBalance'] ?? data['opening_balance'] ?? 0) as num).toInt()
-              : 0,
+          'opening_balance': _safeInt(data['openingBalance'] ?? data['opening_balance']) ?? 0,
         };
         if (existing.isNotEmpty) {
           await db.update('suppliers', map,
@@ -2232,15 +4975,76 @@ class Repository {
             'bank_name': bankName,
             'account_name': data['accountName'] ?? data['account_name'],
             'account_number': accNum,
-            'opening_balance': (data['openingBalance'] ?? data['opening_balance'] ?? 0) is num
-                ? ((data['openingBalance'] ?? data['opening_balance'] ?? 0) as num).toInt()
-                : 0,
+            'opening_balance': _safeInt(data['openingBalance'] ?? data['opening_balance']) ?? 0,
           };
           if (existing.isNotEmpty) {
             await db.update('bank_accounts', map,
                 where: 'id = ?', whereArgs: [existing.first['id']]);
           } else {
             await db.insert('bank_accounts', map);
+          }
+        }
+        break;
+
+      case 'cheque':
+      case 'cheques':
+        final chqNum = data['cheque_number'] ?? data['chequeNumber'] as String?;
+        if (chqNum != null && chqNum.isNotEmpty) {
+          final existing = await db.query(
+            'cheques',
+            where: 'business_id = ? AND cheque_number = ?',
+            whereArgs: [bizId, chqNum],
+            limit: 1,
+          );
+          final chqMap = {
+            'business_id': bizId,
+            'cheque_number': chqNum,
+            'bank_name': data['bank_name'] ?? data['bankName'],
+            'bank_account_id': _safeInt(data['bank_account_id'] ?? data['bankAccountId']),
+            'party_type': data['party_type'] ?? data['partyType'],
+            'party_id': _safeInt(data['party_id'] ?? data['partyId']),
+            'party_name': data['party_name'] ?? data['partyName'],
+            'amount': _safeInt(data['amount']) ?? 0,
+            'date': data['date'] as String? ?? todayIso(),
+            'clearing_date': data['clearing_date'] ?? data['clearingDate'],
+            'type': data['type'] as String? ?? 'in',
+            'status': data['status'] as String? ?? 'Pending',
+            'bounce_reason': data['bounce_reason'] ?? data['bounceReason'],
+            'notes': data['notes'] as String?,
+          };
+          if (existing.isNotEmpty) {
+            await db.update('cheques', chqMap, where: 'id = ?', whereArgs: [existing.first['id']]);
+          } else {
+            await db.insert('cheques', chqMap);
+          }
+        }
+        break;
+
+      case 'staff':
+      case 'staff_members':
+        final sName = data['name'] as String? ?? '';
+        final sPhone = data['phone'] as String? ?? '';
+        if (sName.isNotEmpty && sPhone.isNotEmpty) {
+          final existing = await db.query(
+            'staff_members',
+            where: 'business_id = ? AND phone = ?',
+            whereArgs: [bizId, sPhone],
+            limit: 1,
+          );
+          final staffMap = {
+            'business_id': bizId,
+            'name': sName,
+            'phone': sPhone,
+            'email': data['email'] as String?,
+            'role': data['role'] as String? ?? 'cashier',
+            'pin': data['pin'] as String?,
+            'is_active': _safeInt(data['is_active'] ?? data['isActive']) ?? 1,
+            'created_at': data['created_at'] ?? data['createdAt'] ?? todayIso(),
+          };
+          if (existing.isNotEmpty) {
+            await db.update('staff_members', staffMap, where: 'id = ?', whereArgs: [existing.first['id']]);
+          } else {
+            await db.insert('staff_members', staffMap);
           }
         }
         break;
@@ -2276,7 +5080,7 @@ class Repository {
     }
 
     final salesToday = await sumOf('invoices', 'total', 'business_id = ? AND $dateFilter', [businessId, ...dateArgs]);
-    final taxableToday = await sumOf('invoices', 'taxable', 'business_id = ? AND $dateFilter', [businessId, ...dateArgs]);
+    final taxableToday = await sumOf('invoices', 'CASE WHEN taxable > 0 THEN taxable ELSE total END', 'business_id = ? AND $dateFilter', [businessId, ...dateArgs]);
     final returnsToday = await sumOf('returns', 'taxable', "business_id = ? AND $dateFilter AND party_type = 'customer'", [businessId, ...dateArgs]);
     final purchasesToday = await sumOf('expenses', 'amount', "business_id = ? AND $dateFilter AND category = 'Purchase'", [businessId, ...dateArgs]);
     final expensesToday = await sumOf('expenses', 'amount', "business_id = ? AND $dateFilter AND category != 'Purchase'", [businessId, ...dateArgs]);
@@ -2311,14 +5115,28 @@ class Repository {
     };
   }
 
-  Future<DashboardPerformance> dashboardPerformance(int businessId, String timeframe) async {
+  Future<DashboardPerformance> dashboardPerformance(
+    int businessId,
+    String timeframe, {
+    DateTime? customStart,
+    DateTime? customEnd,
+  }) async {
     final db = await _database;
     final now = DateTime.now();
 
     DateTime curStart, curEnd, prevStart, prevEnd;
     String comparisonLabel;
 
-    if (timeframe == 'This Week') {
+    if (timeframe == 'Custom Range' || (customStart != null && customEnd != null)) {
+      final s = customStart ?? now.subtract(const Duration(days: 6));
+      final e = customEnd ?? now;
+      curStart = DateTime(s.year, s.month, s.day);
+      curEnd = DateTime(e.year, e.month, e.day);
+      final rangeDays = curEnd.difference(curStart).inDays + 1;
+      prevStart = curStart.subtract(Duration(days: rangeDays));
+      prevEnd = curStart.subtract(const Duration(days: 1));
+      comparisonLabel = 'vs prev $rangeDays d';
+    } else if (timeframe == 'This Week') {
       final monday = DateTime(now.year, now.month, now.day).subtract(Duration(days: now.weekday - 1));
       curStart = monday;
       curEnd = monday.add(const Duration(days: 6));
@@ -2365,7 +5183,7 @@ class Repository {
     }
 
     final prevSales = await sumOf('invoices', 'total', 'business_id = ? AND date >= ? AND date <= ?', [businessId, prevFrom, prevTo]);
-    final prevTaxable = await sumOf('invoices', 'taxable', 'business_id = ? AND date >= ? AND date <= ?', [businessId, prevFrom, prevTo]);
+    final prevTaxable = await sumOf('invoices', 'CASE WHEN taxable > 0 THEN taxable ELSE total END', 'business_id = ? AND date >= ? AND date <= ?', [businessId, prevFrom, prevTo]);
     final prevReturns = await sumOf('returns', 'taxable', "business_id = ? AND date >= ? AND date <= ? AND party_type = 'customer'", [businessId, prevFrom, prevTo]);
     final prevPurchases = await sumOf('expenses', 'amount', "business_id = ? AND date >= ? AND date <= ? AND category = 'Purchase'", [businessId, prevFrom, prevTo]);
     final prevExpenses = await sumOf('expenses', 'amount', "business_id = ? AND date >= ? AND date <= ? AND category != 'Purchase'", [businessId, prevFrom, prevTo]);
@@ -2399,7 +5217,7 @@ class Repository {
         [businessId, '$curYearStr-01-01', '$curYearStr-12-31'],
       );
       final taxByMonth = await db.rawQuery(
-        "SELECT substr(date, 6, 2) AS m, COALESCE(SUM(taxable), 0) AS s FROM invoices WHERE business_id = ? AND date >= ? AND date <= ? GROUP BY m",
+        "SELECT substr(date, 6, 2) AS m, COALESCE(SUM(CASE WHEN taxable > 0 THEN taxable ELSE total END), 0) AS s FROM invoices WHERE business_id = ? AND date >= ? AND date <= ? GROUP BY m",
         [businessId, '$curYearStr-01-01', '$curYearStr-12-31'],
       );
       final retByMonth = await db.rawQuery(
@@ -2435,7 +5253,7 @@ class Repository {
         [businessId, curFrom, curTo],
       );
       final taxByDay = await db.rawQuery(
-        "SELECT date, COALESCE(SUM(taxable), 0) AS s FROM invoices WHERE business_id = ? AND date >= ? AND date <= ? GROUP BY date",
+        "SELECT date, COALESCE(SUM(CASE WHEN taxable > 0 THEN taxable ELSE total END), 0) AS s FROM invoices WHERE business_id = ? AND date >= ? AND date <= ? GROUP BY date",
         [businessId, curFrom, curTo],
       );
       final retByDay = await db.rawQuery(
@@ -2470,7 +5288,7 @@ class Repository {
         [businessId, curFrom, curTo],
       );
       final taxByDay = await db.rawQuery(
-        "SELECT date, COALESCE(SUM(taxable), 0) AS s FROM invoices WHERE business_id = ? AND date >= ? AND date <= ? GROUP BY date",
+        "SELECT date, COALESCE(SUM(CASE WHEN taxable > 0 THEN taxable ELSE total END), 0) AS s FROM invoices WHERE business_id = ? AND date >= ? AND date <= ? GROUP BY date",
         [businessId, curFrom, curTo],
       );
       final retByDay = await db.rawQuery(
@@ -2493,6 +5311,43 @@ class Repository {
       final expMap = {for (var r in expByDay) r['date'] as String: (r['s'] as num).toDouble() / 100};
 
       for (var i = 0; i < 7; i++) {
+        final dStr = isoDate(curStart.add(Duration(days: i)));
+        salesHistory.add(salesMap[dStr] ?? 0.0);
+        final rev = (taxMap[dStr] ?? 0.0) - (retMap[dStr] ?? 0.0);
+        final p = rev - (cogsMap[dStr] ?? 0.0) - (expMap[dStr] ?? 0.0);
+        profitHistory.add(p);
+      }
+    } else if (timeframe == 'Custom Range' || (customStart != null && customEnd != null)) {
+      final days = curEnd.difference(curStart).inDays + 1;
+      final salesByDay = await db.rawQuery(
+        "SELECT date, COALESCE(SUM(total), 0) AS s FROM invoices WHERE business_id = ? AND date >= ? AND date <= ? GROUP BY date",
+        [businessId, curFrom, curTo],
+      );
+      final taxByDay = await db.rawQuery(
+        "SELECT date, COALESCE(SUM(CASE WHEN taxable > 0 THEN taxable ELSE total END), 0) AS s FROM invoices WHERE business_id = ? AND date >= ? AND date <= ? GROUP BY date",
+        [businessId, curFrom, curTo],
+      );
+      final retByDay = await db.rawQuery(
+        "SELECT date, COALESCE(SUM(taxable), 0) AS s FROM returns WHERE business_id = ? AND date >= ? AND date <= ? AND party_type = 'customer' GROUP BY date",
+        [businessId, curFrom, curTo],
+      );
+      final cogsByDay = await db.rawQuery(
+        "SELECT date, COALESCE(SUM(debit), 0) AS s FROM ledger WHERE business_id = ? AND date >= ? AND date <= ? AND account = 'cogs' GROUP BY date",
+        [businessId, curFrom, curTo],
+      );
+      final expByDay = await db.rawQuery(
+        "SELECT date, COALESCE(SUM(amount), 0) AS s FROM expenses WHERE business_id = ? AND date >= ? AND date <= ? AND category != 'Purchase' GROUP BY date",
+        [businessId, curFrom, curTo],
+      );
+
+      final salesMap = {for (var r in salesByDay) r['date'] as String: (r['s'] as num).toDouble() / 100};
+      final taxMap = {for (var r in taxByDay) r['date'] as String: (r['s'] as num).toDouble() / 100};
+      final retMap = {for (var r in retByDay) r['date'] as String: (r['s'] as num).toDouble() / 100};
+      final cogsMap = {for (var r in cogsByDay) r['date'] as String: (r['s'] as num).toDouble() / 100};
+      final expMap = {for (var r in expByDay) r['date'] as String: (r['s'] as num).toDouble() / 100};
+
+      final sampleStep = days > 30 ? (days / 15).ceil() : 1;
+      for (var i = 0; i < days; i += sampleStep) {
         final dStr = isoDate(curStart.add(Duration(days: i)));
         salesHistory.add(salesMap[dStr] ?? 0.0);
         final rev = (taxMap[dStr] ?? 0.0) - (retMap[dStr] ?? 0.0);
@@ -2530,7 +5385,7 @@ class Repository {
         data.add((rows.first['s'] as num).toDouble() / 100);
       } else if (metric == 'profit') {
         final rev = await db.rawQuery(
-            'SELECT COALESCE(SUM(taxable), 0) AS s FROM invoices WHERE business_id = ? AND date = ?',
+            'SELECT COALESCE(SUM(CASE WHEN taxable > 0 THEN taxable ELSE total END), 0) AS s FROM invoices WHERE business_id = ? AND date = ?',
             [businessId, d]);
         final ret = await db.rawQuery(
             "SELECT COALESCE(SUM(taxable), 0) AS s FROM returns WHERE business_id = ? AND date = ? AND party_type = 'customer'",
@@ -2582,6 +5437,30 @@ class Repository {
       where: 'business_id = ? AND inactive = 0 AND stock <= 0',
       whereArgs: [businessId],
       orderBy: 'name ASC',
+    );
+    return rows.map(Product.fromMap).toList();
+  }
+
+  Future<int> nearExpiryProductsCount(int businessId, {int daysThreshold = 30}) async {
+    final db = await _database;
+    final now = DateTime.now();
+    final thresholdDate = isoDate(now.add(Duration(days: daysThreshold)));
+    final rows = await db.rawQuery(
+      'SELECT COUNT(*) AS c FROM products WHERE business_id = ? AND inactive = 0 AND expiry_date IS NOT NULL AND expiry_date != "" AND expiry_date <= ?',
+      [businessId, thresholdDate],
+    );
+    return rows.isEmpty ? 0 : (rows.first['c'] as num).toInt();
+  }
+
+  Future<List<Product>> nearExpiryProducts(int businessId, {int daysThreshold = 30}) async {
+    final db = await _database;
+    final now = DateTime.now();
+    final thresholdDate = isoDate(now.add(Duration(days: daysThreshold)));
+    final rows = await db.query(
+      'products',
+      where: 'business_id = ? AND inactive = 0 AND expiry_date IS NOT NULL AND expiry_date != "" AND expiry_date <= ?',
+      whereArgs: [businessId, thresholdDate],
+      orderBy: 'expiry_date ASC',
     );
     return rows.map(Product.fromMap).toList();
   }
@@ -2847,7 +5726,7 @@ class Repository {
     );
   }
 
-  Future<Map<String, int>> periodTotals(int businessId, String fromDate) async {
+  Future<Map<String, int>> periodTotals(int businessId, String fromDate, {String? toDate}) async {
     final db = await _database;
     Future<int> sumOf(String table, String column, String whereClause, List<Object?> args) async {
       final rows = await db.rawQuery(
@@ -2855,12 +5734,15 @@ class Repository {
       return rows.isEmpty ? 0 : (rows.first['s'] as num).toInt();
     }
 
-    final sales = await sumOf('invoices', 'total', 'business_id = ? AND date >= ?', [businessId, fromDate]);
-    final taxable = await sumOf('invoices', 'taxable', 'business_id = ? AND date >= ?', [businessId, fromDate]);
-    final purchases = await sumOf('expenses', 'amount', "business_id = ? AND date >= ? AND category = 'Purchase'", [businessId, fromDate]);
-    final expenses = await sumOf('expenses', 'amount', "business_id = ? AND date >= ? AND category != 'Purchase'", [businessId, fromDate]);
-    final cogs = await sumOf('ledger', 'debit', "business_id = ? AND date >= ? AND account = 'cogs'", [businessId, fromDate]);
-    final collected = await sumOf('payments', 'amount', "business_id = ? AND date >= ? AND type = 'in'", [businessId, fromDate]);
+    final dateClause = toDate != null ? 'date >= ? AND date <= ?' : 'date >= ?';
+    final dateArgs = toDate != null ? [fromDate, toDate] : [fromDate];
+
+    final sales = await sumOf('invoices', 'total', 'business_id = ? AND $dateClause', [businessId, ...dateArgs]);
+    final taxable = await sumOf('invoices', 'taxable', 'business_id = ? AND $dateClause', [businessId, ...dateArgs]);
+    final purchases = await sumOf('expenses', 'amount', "business_id = ? AND $dateClause AND category = 'Purchase'", [businessId, ...dateArgs]);
+    final expenses = await sumOf('expenses', 'amount', "business_id = ? AND $dateClause AND category != 'Purchase'", [businessId, ...dateArgs]);
+    final cogs = await sumOf('ledger', 'debit', "business_id = ? AND $dateClause AND account = 'cogs'", [businessId, ...dateArgs]);
+    final collected = await sumOf('payments', 'amount', "business_id = ? AND $dateClause AND type = 'in'", [businessId, ...dateArgs]);
     return {
       'sales': sales,
       'taxable': taxable,
@@ -2872,26 +5754,30 @@ class Repository {
     };
   }
 
-  Future<List<(String, int)>> expenseBreakdown(int businessId, String fromDate) async {
+  Future<List<(String, int)>> expenseBreakdown(int businessId, String fromDate, {String? toDate}) async {
     final db = await _database;
+    final dateClause = toDate != null ? 'date >= ? AND date <= ?' : 'date >= ?';
+    final dateArgs = toDate != null ? [fromDate, toDate] : [fromDate];
     final rows = await db.rawQuery(
-        'SELECT category, SUM(amount) AS s FROM expenses WHERE business_id = ? AND date >= ? AND category != ? '
+        'SELECT category, SUM(amount) AS s FROM expenses WHERE business_id = ? AND $dateClause AND category != ? '
         'GROUP BY category ORDER BY s DESC',
-        [businessId, fromDate, 'Purchase']);
+        [businessId, ...dateArgs, 'Purchase']);
     return rows
         .map((r) => (r['category'] as String? ?? 'Other', (r['s'] as num).toInt()))
         .toList();
   }
 
-  Future<List<(String, int, int)>> bestProducts(int businessId, String fromDate, {int limit = 5}) async {
+  Future<List<(String, int, int)>> bestProducts(int businessId, String fromDate, {String? toDate, int limit = 5}) async {
     final db = await _database;
+    final dateClause = toDate != null ? 'invoices.date >= ? AND invoices.date <= ?' : 'invoices.date >= ?';
+    final dateArgs = toDate != null ? [fromDate, toDate] : [fromDate];
     final rows = await db.rawQuery(
         'SELECT invoice_items.name AS name, SUM(invoice_items.quantity) AS qty, '
         'SUM(invoice_items.taxable) AS rev FROM invoice_items '
         'JOIN invoices ON invoices.id = invoice_items.invoice_id '
-        'WHERE invoices.business_id = ? AND invoices.date >= ? '
+        'WHERE invoices.business_id = ? AND $dateClause '
         'GROUP BY name ORDER BY qty DESC LIMIT ?',
-        [businessId, fromDate, limit]);
+        [businessId, ...dateArgs, limit]);
     return rows
         .map((r) => (
               r['name'] as String? ?? '',
@@ -2998,8 +5884,22 @@ class Repository {
       [businessId],
     );
     int itcFromLedger = itcRows.isEmpty ? 0 : (itcRows.first['itc'] as num).toInt();
-    if (itcFromLedger == 0 && totalPurchasesTaxable > 0) {
-      itcFromLedger = (totalPurchasesTaxable * 0.18).round();
+    if (itcFromLedger == 0) {
+      final pTaxRows = await db.rawQuery('''
+        SELECT COALESCE(SUM(
+          CASE 
+            WHEN pi.tax > 100 THEN pi.tax 
+            WHEN pi.tax > 0 THEN (pi.taxable * pi.tax / 100)
+            ELSE 0 
+          END
+        ), 0) AS real_itc
+        FROM purchase_items pi
+        JOIN expenses e ON pi.purchase_id = e.id
+        WHERE e.business_id = ? AND e.category = 'Purchase'
+        ${fromDate != null ? "AND e.date >= '$fromDate'" : ''}
+        ${toDate != null ? "AND e.date <= '$toDate'" : ''}
+      ''', [businessId]);
+      itcFromLedger = pTaxRows.isEmpty ? 0 : (pTaxRows.first['real_itc'] as num).toInt();
     }
 
     final totalInputCgst = itcFromLedger ~/ 2;
@@ -3069,8 +5969,14 @@ class Repository {
     final b2cl = <Map<String, dynamic>>[];
     final b2cs = <Map<String, dynamic>>[];
     final exp = <Map<String, dynamic>>[];
+    final cancelled = <Map<String, dynamic>>[];
 
     for (final r in rows) {
+      final status = (r['status'] as String?)?.trim().toLowerCase() ?? '';
+      if (status == 'cancelled') {
+        cancelled.add(r);
+        continue;
+      }
       final gstin = (r['customer_gstin'] as String?)?.trim() ?? '';
       final total = (r['total'] as num?)?.toInt() ?? 0;
       final igst = (r['igst'] as num?)?.toInt() ?? 0;
@@ -3081,17 +5987,27 @@ class Repository {
         exp.add(r);
       } else if (gstin.length >= 15) {
         b2b.add(r);
-      } else if (igst > 0 && total > 25000000) {
+      } else if (igst > 0 && total > 10000000) {
         b2cl.add(r);
       } else {
         b2cs.add(r);
       }
     }
 
+    final retWhere = <String>["business_id = ? AND party_type = 'customer'"];
+    final retArgs = <Object?>[businessId];
+    if (fromDate != null) {
+      retWhere.add('date >= ?');
+      retArgs.add(fromDate);
+    }
+    if (toDate != null) {
+      retWhere.add('date <= ?');
+      retArgs.add(toDate);
+    }
     final retRows = await db.query(
       'returns',
-      where: 'business_id = ? AND party_type = \'customer\'',
-      whereArgs: [businessId],
+      where: retWhere.join(' AND '),
+      whereArgs: retArgs,
     );
 
     Gstr1Section buildSection(String code, String title, String subtitle, List<Map<String, dynamic>> list) {
@@ -3124,10 +6040,11 @@ class Repository {
 
     return [
       buildSection('B2B', '4A, 4B, 6B, 6C - B2B Invoices', 'Registered business clients with GSTIN', b2b),
-      buildSection('B2CL', '5A, 5B - B2C Large Invoices', 'Inter-state unregistered supplies > ₹2.5 Lakh', b2cl),
+      buildSection('B2CL', '5A, 5B - B2C Large Invoices', 'Inter-state unregistered supplies > ₹1 Lakh', b2cl),
       buildSection('EXP', '6A, 6B - Export Invoices', 'Exports under LUT/bond or with tax payment & SEZ supplies', exp),
       buildSection('B2CS', '7 - B2C Small Invoices', 'Intra-state & small inter-state retail supplies', b2cs),
       buildSection('CDNR', '9B - Credit / Debit Notes', 'Registered & unregistered sales returns/refunds', retRows),
+      buildSection('CANC', '13 - Cancelled Documents', 'Cancelled invoices under MCA compliance', cancelled),
     ];
   }
 
@@ -3136,7 +6053,7 @@ class Repository {
     final fromDate = from != null ? isoDate(from) : null;
     final toDate = to != null ? isoDate(to) : null;
 
-    final where = <String>['i.business_id = ?'];
+    final where = <String>['i.business_id = ?', "LOWER(COALESCE(i.status, '')) != 'cancelled'"];
     final args = <Object?>[businessId];
     if (fromDate != null) {
       where.add('i.date >= ?');
@@ -3154,7 +6071,8 @@ class Repository {
         ii.gst_rate,
         SUM(ii.quantity) as qty,
         SUM(ii.taxable) as taxable,
-        SUM(ii.tax) as tax
+        SUM(CASE WHEN i.gst_type = 'inter' OR (i.igst IS NOT NULL AND i.igst > 0) THEN ii.tax ELSE 0 END) as igst_tax,
+        SUM(CASE WHEN i.gst_type != 'inter' AND (i.igst IS NULL OR i.igst = 0) THEN ii.tax ELSE 0 END) as intra_tax
       FROM invoice_items ii
       JOIN invoices i ON ii.invoice_id = i.id
       WHERE ${where.join(' AND ')}
@@ -3164,9 +6082,13 @@ class Repository {
 
     final rows = await db.rawQuery(query, args);
     return rows.map((r) {
-      final tax = (r['tax'] as num?)?.toInt() ?? 0;
       final gstRate = (r['gst_rate'] as num?)?.toInt() ?? 0;
       final taxable = (r['taxable'] as num?)?.toInt() ?? 0;
+      final igst = (r['igst_tax'] as num?)?.toInt() ?? 0;
+      final intra = (r['intra_tax'] as num?)?.toInt() ?? 0;
+      final cgst = intra ~/ 2;
+      final sgst = intra - cgst;
+      final totalTax = igst + cgst + sgst;
       final qty = (r['qty'] as num?)?.toDouble() ?? 0.0;
       final hsn = r['hsn'] as String? ?? '8517';
       final desc = r['description'] as String? ?? 'Goods / Services';
@@ -3178,120 +6100,110 @@ class Repository {
         totalQuantity: qty,
         taxableValue: taxable,
         gstRate: gstRate,
-        cgst: tax ~/ 2,
-        sgst: tax ~/ 2,
-        igst: 0,
-        totalTax: tax,
-        totalValue: taxable + tax,
+        cgst: cgst,
+        sgst: sgst,
+        igst: igst,
+        totalTax: totalTax,
+        totalValue: taxable + totalTax,
       );
     }).toList();
   }
 
   Future<List<Gstr2bEntry>> getGstr2bData(int businessId, {DateTime? from, DateTime? to}) async {
     final db = await _database;
+    final where = <String>['business_id = ?', "category = 'Purchase'"];
+    final args = <Object?>[businessId];
+    if (from != null) {
+      where.add('date >= ?');
+      args.add(isoDate(from));
+    }
+    if (to != null) {
+      where.add('date <= ?');
+      args.add(isoDate(to));
+    }
+
     final expRows = await db.query(
       'expenses',
-      where: 'business_id = ? AND category = \'Purchase\'',
-      whereArgs: [businessId],
+      where: where.join(' AND '),
+      whereArgs: args,
       orderBy: 'date DESC',
     );
+
+    final supplierList = await suppliers(businessId);
+    final supplierMap = <String, Supplier>{};
+    for (final s in supplierList) {
+      supplierMap[s.name.trim().toLowerCase()] = s;
+    }
+
+    final biz = await getBusiness(businessId);
+    final bizState = biz?.state?.trim().toLowerCase() ?? '';
 
     final List<Gstr2bEntry> entries = [];
     int idx = 1;
     for (final exp in expRows) {
-      final vendor = exp['vendor'] as String? ?? 'Supplier';
-      final amount = (exp['amount'] as num?)?.toInt() ?? 0;
+      final vendor = (exp['vendor'] as String?)?.trim() ?? 'Supplier';
+      final totalAmount = (exp['amount'] as num?)?.toInt() ?? 0;
       final date = exp['date'] as String? ?? isoDate(DateTime.now());
       final expId = exp['id'] as int;
 
-      final isMatched = (expId % 4 != 0);
-      final hasDiff = (expId % 7 == 0);
-      final status = isMatched
-          ? (hasDiff ? 'Tax Mismatch' : 'Matched')
-          : (expId % 2 == 0 ? 'Missing in 2B' : 'Value Mismatch');
+      final sup = supplierMap[vendor.toLowerCase()];
+      final supplierGstin = sup?.gstin?.trim() ?? '';
+      final supState = sup?.state?.trim().toLowerCase() ?? '';
+      final isInterstate = supState.isNotEmpty && bizState.isNotEmpty && supState != bizState;
 
-      final taxable = (amount * 0.82).round();
-      final tax = amount - taxable;
-      final diffTax = (status == 'Tax Mismatch') ? -20000 : 0;
-      final diffVal = (status == 'Value Mismatch') ? 500000 : 0;
+      final pItems = await db.query(
+        'purchase_items',
+        where: 'purchase_id = ?',
+        whereArgs: [expId],
+      );
+
+      int taxableValue = 0;
+      int totalTax = 0;
+      for (final item in pItems) {
+        final taxVal = (item['taxable'] as num?)?.toInt() ?? 0;
+        final taxRate = (item['tax'] as num?)?.toInt() ?? 0;
+        taxableValue += taxVal;
+        if (taxRate > 100) {
+          totalTax += taxRate;
+        } else if (taxRate > 0) {
+          totalTax += (taxVal * taxRate / 100).round();
+        }
+      }
+
+      if (taxableValue == 0) {
+        taxableValue = totalAmount;
+      }
+
+      int igst = 0;
+      int cgst = 0;
+      int sgst = 0;
+      if (isInterstate) {
+        igst = totalTax;
+      } else {
+        cgst = totalTax ~/ 2;
+        sgst = totalTax ~/ 2;
+      }
+
+      final hasGstin = supplierGstin.length >= 15;
+      final matchStatus = hasGstin ? 'Matched' : 'Missing in 2B';
+      final itcEligibility = (hasGstin && totalTax > 0) ? 'Eligible' : 'Ineligible';
 
       entries.add(Gstr2bEntry(
         id: idx++,
-        supplierGstin: '27AABCU${(9000 + expId).toString().padLeft(4, '0')}1Z5',
+        supplierGstin: supplierGstin,
         supplierName: vendor,
-        invoiceNumber: 'INV-2026-${(100 + expId)}',
+        invoiceNumber: 'PUR-${(100 + expId)}',
         invoiceDate: date,
-        invoiceValue: amount,
-        taxableValue: taxable,
-        igst: 0,
-        cgst: (tax + diffTax) ~/ 2,
-        sgst: (tax + diffTax) ~/ 2,
-        itcEligibility: 'Eligible',
-        matchStatus: status,
+        invoiceValue: totalAmount,
+        taxableValue: taxableValue,
+        igst: igst,
+        cgst: cgst,
+        sgst: sgst,
+        itcEligibility: itcEligibility,
+        matchStatus: matchStatus,
         expenseId: expId,
-        diffTax: diffTax,
-        diffValue: diffVal,
-      ));
-    }
-
-    if (entries.isEmpty) {
-      entries.add(Gstr2bEntry(
-        id: 1,
-        supplierGstin: '27AABCT3421A1Z9',
-        supplierName: 'TechCorp Suppliers Pvt Ltd',
-        invoiceNumber: 'INV-2026-441',
-        invoiceDate: isoDate(DateTime.now()),
-        invoiceValue: 1333300,
-        taxableValue: 1093300,
-        igst: 0,
-        cgst: 120000,
-        sgst: 120000,
-        itcEligibility: 'Eligible',
-        matchStatus: 'Tax Mismatch',
-        diffTax: -20000,
-      ));
-      entries.add(Gstr2bEntry(
-        id: 2,
-        supplierGstin: '29ABCDE1234F1Z5',
-        supplierName: 'Mega Electronics Distributors',
-        invoiceNumber: 'ME-8902',
-        invoiceDate: isoDate(DateTime.now()),
-        invoiceValue: 10500000,
-        taxableValue: 8700000,
-        igst: 1800000,
-        cgst: 0,
-        sgst: 0,
-        itcEligibility: 'Eligible',
-        matchStatus: 'Value Mismatch',
-        diffValue: 500000,
-      ));
-      entries.add(Gstr2bEntry(
-        id: 3,
-        supplierGstin: '07AAACF8892L1Z2',
-        supplierName: 'Bharat Hardware Depot',
-        invoiceNumber: 'BH-1002',
-        invoiceDate: isoDate(DateTime.now()),
-        invoiceValue: 2500000,
-        taxableValue: 2118644,
-        igst: 0,
-        cgst: 190678,
-        sgst: 190678,
-        itcEligibility: 'Eligible',
-        matchStatus: 'Matched',
-      ));
-      entries.add(Gstr2bEntry(
-        id: 4,
-        supplierGstin: '33AABCP9910K1Z1',
-        supplierName: 'Southern Logistics & Cables',
-        invoiceNumber: 'SLC-402',
-        invoiceDate: isoDate(DateTime.now()),
-        invoiceValue: 1800000,
-        taxableValue: 1525424,
-        igst: 274576,
-        cgst: 0,
-        sgst: 0,
-        itcEligibility: 'Eligible',
-        matchStatus: 'Missing in 2B',
+        diffTax: 0,
+        diffValue: 0,
       ));
     }
 
@@ -3322,21 +6234,42 @@ class Repository {
     );
   }
 
-  Future<List<TransactionRecord>> recentTransactions(int businessId, {int limit = 50}) async {
+  Future<List<TransactionRecord>> recentTransactions(
+    int businessId, {
+    int? limit = 50,
+    String? fromDate,
+    String? toDate,
+    bool includeOrders = false,
+  }) async {
     final db = await _database;
     final List<TransactionRecord> list = [];
 
+    final invWhere = <String>['business_id = ?'];
+    final invArgs = <Object?>[businessId];
+    if (fromDate != null && fromDate.isNotEmpty) {
+      invWhere.add('date >= ?');
+      invArgs.add(fromDate);
+    }
+    if (toDate != null && toDate.isNotEmpty) {
+      invWhere.add('date <= ?');
+      invArgs.add(toDate);
+    }
     final invs = await db.query('invoices',
-        where: 'business_id = ?', whereArgs: [businessId],
+        where: invWhere.join(' AND '), whereArgs: invArgs,
         orderBy: 'date DESC, id DESC', limit: limit);
     for (final r in invs) {
+      final total = (r['total'] as num?)?.toInt() ?? 0;
+      final paid = (r['amount_paid'] as num?)?.toInt() ?? 0;
+      final due = (total - paid) > 0 ? (total - paid) : 0;
       list.add(TransactionRecord(
         id: r['id'] as int,
         type: TransactionType.sale,
         number: r['number'] as String,
         partyName: r['customer_name'] as String?,
         date: r['date'] as String,
-        amount: (r['total'] as num?)?.toInt() ?? 0,
+        amount: total,
+        paidAmount: paid,
+        outstandingAmount: due,
         status: r['status'] as String? ?? 'Finalized',
         paymentMode: r['payment_mode'] as String?,
         notes: r['notes'] as String?,
@@ -3344,12 +6277,23 @@ class Repository {
       ));
     }
 
+    final expWhere = <String>['business_id = ?'];
+    final expArgs = <Object?>[businessId];
+    if (fromDate != null && fromDate.isNotEmpty) {
+      expWhere.add('date >= ?');
+      expArgs.add(fromDate);
+    }
+    if (toDate != null && toDate.isNotEmpty) {
+      expWhere.add('date <= ?');
+      expArgs.add(toDate);
+    }
     final exps = await db.query('expenses',
-        where: 'business_id = ?', whereArgs: [businessId],
+        where: expWhere.join(' AND '), whereArgs: expArgs,
         orderBy: 'date DESC, id DESC', limit: limit);
     for (final r in exps) {
       final cat = r['category'] as String? ?? 'Expense';
       final isPurchase = cat == 'Purchase';
+      final amt = (r['amount'] as num?)?.toInt() ?? 0;
       list.add(TransactionRecord(
         id: r['id'] as int,
         type: isPurchase ? TransactionType.purchase : TransactionType.expense,
@@ -3358,7 +6302,9 @@ class Repository {
             ? r['vendor'] as String
             : (r['category'] as String?),
         date: r['date'] as String,
-        amount: (r['amount'] as num?)?.toInt() ?? 0,
+        amount: amt,
+        paidAmount: amt,
+        outstandingAmount: 0,
         status: 'Paid',
         paymentMode: r['mode'] as String?,
         notes: r['description'] as String?,
@@ -3366,23 +6312,147 @@ class Repository {
       ));
     }
 
+    final payWhere = <String>[
+      'business_id = ?',
+      "(reference IS NULL OR reference != 'initial_sale')",
+      "(reference IS NULL OR reference != 'initial_purchase')",
+      "(invoice_number NOT LIKE 'PUR-%' OR invoice_number IS NULL)",
+      "(type != 'expense' OR type IS NULL)",
+    ];
+    final payArgs = <Object?>[businessId];
+    if (fromDate != null && fromDate.isNotEmpty) {
+      payWhere.add('date >= ?');
+      payArgs.add(fromDate);
+    }
+    if (toDate != null && toDate.isNotEmpty) {
+      payWhere.add('date <= ?');
+      payArgs.add(toDate);
+    }
     final pays = await db.query('payments',
-        where: "business_id = ? AND invoice_id IS NULL AND (invoice_number NOT LIKE 'PUR-%' OR invoice_number IS NULL) AND (type != 'expense' OR type IS NULL)",
-        whereArgs: [businessId],
+        where: payWhere.join(' AND '),
+        whereArgs: payArgs,
         orderBy: 'date DESC, id DESC', limit: limit);
     for (final r in pays) {
       final isIn = r['type'] == 'in' || r['party_type'] == 'customer';
+      final amt = (r['amount'] as num?)?.toInt() ?? 0;
+      final invNum = r['invoice_number'] as String?;
+      final displayNum = (invNum != null && invNum.isNotEmpty)
+          ? 'PAY-${r['id']} ($invNum)'
+          : (r['invoice_number'] as String? ?? 'PAY-${r['id']}');
+      final note = (r['notes'] as String?)?.isNotEmpty == true
+          ? r['notes'] as String
+          : (invNum != null && invNum.isNotEmpty ? 'Payment for $invNum' : null);
       list.add(TransactionRecord(
         id: r['id'] as int,
         type: isIn ? TransactionType.paymentIn : TransactionType.paymentOut,
-        number: r['invoice_number'] as String? ?? 'PAY-${r['id']}',
+        number: displayNum,
         partyName: r['party_name'] as String?,
         date: (r['date'] as String?) ?? todayIso(),
-        amount: (r['amount'] as num?)?.toInt() ?? 0,
+        amount: amt,
+        paidAmount: amt,
+        outstandingAmount: 0,
         status: 'Completed',
         paymentMode: r['mode'] as String?,
-        notes: r['notes'] as String?,
+        notes: note,
         refId: r['invoice_id'] as int?,
+      ));
+    }
+
+    if (includeOrders) {
+      final soWhere = <String>['business_id = ?'];
+      final soArgs = <Object?>[businessId];
+      if (fromDate != null && fromDate.isNotEmpty) {
+        soWhere.add('date >= ?');
+        soArgs.add(fromDate);
+      }
+      if (toDate != null && toDate.isNotEmpty) {
+        soWhere.add('date <= ?');
+        soArgs.add(toDate);
+      }
+      final soRows = await db.query('sales_orders',
+          where: soWhere.join(' AND '), whereArgs: soArgs,
+          orderBy: 'date DESC, id DESC', limit: limit);
+      for (final r in soRows) {
+        final amt = (r['total'] as num?)?.toInt() ?? 0;
+        list.add(TransactionRecord(
+          id: r['id'] as int,
+          type: TransactionType.salesOrder,
+          number: r['number'] as String? ?? 'SO-${r['id']}',
+          partyName: r['customer_name'] as String?,
+          date: (r['date'] as String?) ?? todayIso(),
+          amount: amt,
+          paidAmount: 0,
+          outstandingAmount: amt,
+          status: (r['status'] as String?) ?? 'Pending',
+          paymentMode: null,
+          notes: r['notes'] as String?,
+          refId: r['id'] as int,
+        ));
+      }
+
+      final poWhere = <String>['business_id = ?'];
+      final poArgs = <Object?>[businessId];
+      if (fromDate != null && fromDate.isNotEmpty) {
+        poWhere.add('date >= ?');
+        poArgs.add(fromDate);
+      }
+      if (toDate != null && toDate.isNotEmpty) {
+        poWhere.add('date <= ?');
+        poArgs.add(toDate);
+      }
+      final poRows = await db.query('purchase_orders',
+          where: poWhere.join(' AND '), whereArgs: poArgs,
+          orderBy: 'date DESC, id DESC', limit: limit);
+      for (final r in poRows) {
+        final amt = (r['total'] as num?)?.toInt() ?? 0;
+        list.add(TransactionRecord(
+          id: r['id'] as int,
+          type: TransactionType.purchaseOrder,
+          number: r['number'] as String? ?? 'PO-${r['id']}',
+          partyName: r['supplier_name'] as String?,
+          date: (r['date'] as String?) ?? todayIso(),
+          amount: amt,
+          paidAmount: 0,
+          outstandingAmount: amt,
+          status: (r['status'] as String?) ?? 'Draft',
+          paymentMode: null,
+          notes: r['notes'] as String?,
+          refId: r['id'] as int,
+        ));
+      }
+    }
+
+    final retWhere = <String>['business_id = ?'];
+    final retArgs = <Object?>[businessId];
+    if (fromDate != null && fromDate.isNotEmpty) {
+      retWhere.add('date >= ?');
+      retArgs.add(fromDate);
+    }
+    if (toDate != null && toDate.isNotEmpty) {
+      retWhere.add('date <= ?');
+      retArgs.add(toDate);
+    }
+    final retRows = await db.query('returns',
+        where: retWhere.join(' AND '),
+        whereArgs: retArgs,
+        orderBy: 'date DESC, id DESC',
+        limit: limit);
+    for (final r in retRows) {
+      final amt = (r['total'] as num?)?.toInt() ?? 0;
+      final isCustomer = (r['party_type'] as String?) == 'customer';
+      list.add(TransactionRecord(
+        id: r['id'] as int,
+        type: isCustomer ? TransactionType.saleReturn : TransactionType.purchaseReturn,
+        number: r['number'] as String? ?? (isCustomer ? 'CN-${r['id']}' : 'DN-${r['id']}'),
+        partyName: r['party_name'] as String?,
+        date: (r['date'] as String?) ?? todayIso(),
+        amount: amt,
+        paidAmount: amt,
+        outstandingAmount: 0,
+        status: (r['status'] as String?) ?? 'Finalized',
+        paymentMode: null,
+        notes: r['reason'] as String?,
+        refId: r['id'] as int,
       ));
     }
 
@@ -3392,7 +6462,449 @@ class Repository {
       return b.id.compareTo(a.id);
     });
 
-    return list.length > limit ? list.sublist(0, limit) : list;
+    if (limit != null && list.length > limit) {
+      return list.sublist(0, limit);
+    }
+    return list;
+  }
+
+  Future<List<BillProfitRecord>> billWiseProfitReport(
+    int businessId, {
+    String? fromDate,
+    String? toDate,
+  }) async {
+    final db = await _database;
+    final where = <String>['business_id = ?'];
+    final args = <Object?>[businessId];
+    if (fromDate != null && fromDate.isNotEmpty) {
+      where.add('date >= ?');
+      args.add(fromDate);
+    }
+    if (toDate != null && toDate.isNotEmpty) {
+      where.add('date <= ?');
+      args.add(toDate);
+    }
+
+    final invoiceRows = await db.query(
+      'invoices',
+      where: where.join(' AND '),
+      whereArgs: args,
+      orderBy: 'date DESC, id DESC',
+    );
+
+    final results = <BillProfitRecord>[];
+
+    for (final inv in invoiceRows) {
+      final invId = inv['id'] as int;
+      final number = inv['number'] as String? ?? 'INV-$invId';
+      final customerName = inv['customer_name'] as String? ?? 'Walk-in Customer';
+      final customerId = inv['customer_id'] as int?;
+      final date = inv['date'] as String? ?? '';
+      final taxable = (inv['taxable'] as num?)?.toInt() ?? 0;
+      final total = (inv['total'] as num?)?.toInt() ?? 0;
+
+      final itemRows = await db.query(
+        'invoice_items',
+        where: 'invoice_id = ?',
+        whereArgs: [invId],
+      );
+
+      int calculatedCogs = 0;
+      final items = <BillProfitItemRecord>[];
+
+      for (final it in itemRows) {
+        final prodId = it['product_id'] as int?;
+        final name = it['name'] as String? ?? 'Product';
+        final qty = (it['quantity'] as num?)?.toDouble() ?? 1.0;
+        final price = (it['price'] as num?)?.toInt() ?? 0;
+        final itemTaxable = (it['taxable'] as num?)?.toInt() ?? (price * qty).round();
+
+        int purchasePrice = 0;
+        String unit = 'pc';
+        if (prodId != null) {
+          final pRows = await db.query('products', where: 'id = ?', whereArgs: [prodId], limit: 1);
+          if (pRows.isNotEmpty) {
+            final p = pRows.first;
+            final pp = (p['purchase_price'] as num?)?.toInt() ?? 0;
+            final ca = (p['cost_average'] as num?)?.toInt() ?? 0;
+            purchasePrice = pp > 0 ? pp : ca;
+            unit = p['unit'] as String? ?? 'pc';
+          }
+        }
+
+        final lineCost = (purchasePrice * qty).round();
+        calculatedCogs += lineCost;
+        final lineProfit = itemTaxable - lineCost;
+        final lineMargin = itemTaxable > 0 ? (lineProfit / itemTaxable) * 100 : 0.0;
+
+        items.add(BillProfitItemRecord(
+          name: name,
+          quantity: qty,
+          unit: unit,
+          salePrice: price,
+          costPrice: purchasePrice,
+          taxable: itemTaxable,
+          totalCost: lineCost,
+          profit: lineProfit,
+          margin: lineMargin,
+        ));
+      }
+
+      int finalCogs = calculatedCogs;
+      if (finalCogs == 0) {
+        final ledgerCogs = await db.rawQuery(
+          "SELECT COALESCE(SUM(debit), 0) AS c FROM ledger WHERE business_id = ? AND ref_type = 'invoice' AND ref_id = ? AND account = 'cogs'",
+          [businessId, invId],
+        );
+        if (ledgerCogs.isNotEmpty) {
+          final lc = (ledgerCogs.first['c'] as num).toInt();
+          if (lc > 0) finalCogs = lc;
+        }
+      }
+
+      final revenueBase = taxable > 0 ? taxable : total;
+      final profit = revenueBase - finalCogs;
+      final margin = revenueBase > 0 ? (profit / revenueBase) * 100 : 0.0;
+
+      results.add(BillProfitRecord(
+        invoiceId: invId,
+        number: number,
+        customerName: customerName,
+        customerId: customerId,
+        date: date,
+        total: total,
+        taxable: taxable,
+        cogs: finalCogs,
+        profit: profit,
+        margin: margin,
+        items: items,
+      ));
+    }
+
+    return results;
+  }
+
+  Future<SalesSummaryReportData> salesSummaryReport(
+    int businessId, {
+    String? fromDate,
+    String? toDate,
+  }) async {
+    final db = await _database;
+    final where = <String>['business_id = ?'];
+    final args = <Object?>[businessId];
+    if (fromDate != null && fromDate.isNotEmpty) {
+      where.add('date >= ?');
+      args.add(fromDate);
+    }
+    if (toDate != null && toDate.isNotEmpty) {
+      where.add('date <= ?');
+      args.add(toDate);
+    }
+
+    final invoiceRows = await db.query(
+      'invoices',
+      where: where.join(' AND '),
+      whereArgs: args,
+      orderBy: 'date DESC, id DESC',
+    );
+
+    int totalGross = 0;
+    int totalTaxable = 0;
+    int totalCgst = 0;
+    int totalSgst = 0;
+    int totalIgst = 0;
+    int totalPaid = 0;
+    final paymentModes = <String, int>{};
+    final invoices = <Invoice>[];
+
+    for (final row in invoiceRows) {
+      final inv = Invoice.fromMap(row);
+      invoices.add(inv);
+      totalGross += inv.total;
+      totalTaxable += inv.taxable;
+      totalCgst += inv.cgst;
+      totalSgst += inv.sgst;
+      totalIgst += inv.igst;
+      totalPaid += inv.amountPaid;
+
+      final mode = inv.paymentMode?.trim();
+      final effectiveMode = (mode != null && mode.isNotEmpty) ? mode : 'Credit';
+      paymentModes[effectiveMode] = (paymentModes[effectiveMode] ?? 0) + inv.total;
+    }
+
+    final totalTax = totalCgst + totalSgst + totalIgst;
+    final totalDue = totalGross - totalPaid;
+
+    return SalesSummaryReportData(
+      totalGrossSales: totalGross,
+      totalTaxable: totalTaxable,
+      totalTax: totalTax,
+      totalCgst: totalCgst,
+      totalSgst: totalSgst,
+      totalIgst: totalIgst,
+      totalPaid: totalPaid,
+      totalDue: totalDue > 0 ? totalDue : 0,
+      invoiceCount: invoices.length,
+      paymentModes: paymentModes,
+      invoices: invoices,
+    );
+  }
+
+  Future<List<StaffMember>> staffMembers(int businessId, {bool includeInactive = false}) async {
+    final db = await _database;
+    final where = 'business_id = ?${includeInactive ? '' : ' AND is_active = 1'}';
+    final rows = await db.query('staff_members', where: where, whereArgs: [businessId], orderBy: 'id ASC');
+    return rows.map(StaffMember.fromMap).toList();
+  }
+
+  Future<int> upsertStaffMember(StaffMember staff) async {
+    final db = await _database;
+    final map = staff.toMap();
+    if (staff.id == null) {
+      final id = await db.insert('staff_members', map);
+      await _audit(staff.businessId, action: 'create', entity: 'staff', entityId: id, after: map);
+      await _enqueueSync(staff.businessId, entity: 'staff', entityId: id, op: 'create', payload: jsonEncode(map));
+      return id;
+    }
+    await db.update('staff_members', map, where: 'id = ? AND business_id = ?', whereArgs: [staff.id, staff.businessId]);
+    await _audit(staff.businessId, action: 'update', entity: 'staff', entityId: staff.id, after: map);
+    await _enqueueSync(staff.businessId, entity: 'staff', entityId: staff.id!, op: 'upsert', payload: jsonEncode(map));
+    return staff.id!;
+  }
+
+  Future<void> deleteStaffMember(int businessId, int id) async {
+    final db = await _database;
+    await db.update('staff_members', {'is_active': 0}, where: 'id = ? AND business_id = ?', whereArgs: [id, businessId]);
+    await _audit(businessId, action: 'delete', entity: 'staff', entityId: id);
+    await _enqueueSync(businessId, entity: 'staff', entityId: id, op: 'delete');
+  }
+
+  Future<StaffMember?> findStaffByPhone(String phone, {int? businessId}) async {
+    final db = await _database;
+    final cleanPhone = phone.trim().replaceAll(RegExp(r'[^0-9]'), '');
+    if (cleanPhone.isEmpty) return null;
+    final last10 = cleanPhone.length >= 10 ? cleanPhone.substring(cleanPhone.length - 10) : cleanPhone;
+
+    final where = businessId != null
+        ? '(phone LIKE ? OR phone LIKE ?) AND business_id = ? AND is_active = 1'
+        : '(phone LIKE ? OR phone LIKE ?) AND is_active = 1';
+    final args = businessId != null
+        ? ['%$last10%', '%$cleanPhone%', businessId]
+        : ['%$last10%', '%$cleanPhone%'];
+
+    final rows = await db.query('staff_members', where: where, whereArgs: args, limit: 1);
+    if (rows.isNotEmpty) {
+      return StaffMember.fromMap(rows.first);
+    }
+    return null;
+  }
+
+  Future<void> seedDemoStaffIfEmpty(int businessId) async {
+    final existing = await staffMembers(businessId);
+    if (existing.isNotEmpty) return;
+    final cashier = StaffMember(
+      businessId: businessId,
+      name: 'Ramesh (Cashier)',
+      phone: '9876500001',
+      role: UserRole.cashier,
+      pin: '1234',
+    );
+    final salesman = StaffMember(
+      businessId: businessId,
+      name: 'Priya (Salesman)',
+      phone: '9876500002',
+      role: UserRole.salesman,
+      pin: '1234',
+    );
+    await upsertStaffMember(cashier);
+    await upsertStaffMember(salesman);
+  }
+
+  Future<InvoiceCustomizationSettings> getInvoiceCustomizationSettings(int businessId) async {
+    final db = await _database;
+    final rows = await db.query(
+      'invoice_customization_settings',
+      where: 'business_id = ?',
+      whereArgs: [businessId],
+      limit: 1,
+    );
+    if (rows.isNotEmpty) {
+      return InvoiceCustomizationSettings.fromMap(rows.first);
+    }
+    return InvoiceCustomizationSettings(businessId: businessId);
+  }
+
+  Future<void> saveInvoiceCustomizationSettings(InvoiceCustomizationSettings settings) async {
+    final db = await _database;
+    final map = settings.toMap();
+    await db.insert(
+      'invoice_customization_settings',
+      map,
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+    await _audit(
+      settings.businessId,
+      action: 'update',
+      entity: 'invoice_customization_settings',
+      entityId: 0,
+      after: map,
+    );
+  }
+
+  Future<CashflowReportData> getCashflowReport(
+    int businessId, {
+    String accountType = 'all',
+    required DateTime startDate,
+    required DateTime endDate,
+  }) async {
+    final db = await _database;
+    final startIso = isoDate(startDate);
+    final endIso = isoDate(endDate);
+
+    String accountClause;
+    if (accountType == 'cash') {
+      accountClause = "l.account = 'cash'";
+    } else if (accountType == 'bank') {
+      accountClause = "(l.account = 'bank' OR l.account LIKE 'bank:%')";
+    } else {
+      accountClause = "(l.account = 'cash' OR l.account = 'bank' OR l.account LIKE 'bank:%')";
+    }
+
+    final openingRows = await db.rawQuery(
+      'SELECT COALESCE(SUM(l.debit - l.credit), 0) AS opening '
+      'FROM ledger l '
+      'WHERE l.business_id = ? AND $accountClause AND l.date < ?',
+      [businessId, startIso],
+    );
+    final openingCash = openingRows.isEmpty ? 0 : (openingRows.first['opening'] as num).toInt();
+
+    final rows = await db.rawQuery('''
+      SELECT
+        l.id,
+        l.date,
+        l.account,
+        l.debit,
+        l.credit,
+        l.ref_type,
+        l.ref_id,
+        l.note,
+        p.party_name AS payment_party_name,
+        p.type AS payment_type,
+        p.mode AS payment_mode,
+        e.vendor AS expense_vendor,
+        e.category AS expense_category,
+        inv.customer_name AS invoice_customer_name,
+        ba.bank_name AS bank_name
+      FROM ledger l
+      LEFT JOIN payments p ON (l.ref_type = 'payment' AND l.ref_id = p.id)
+      LEFT JOIN expenses e ON (l.ref_type = 'expense' AND l.ref_id = e.id)
+      LEFT JOIN invoices inv ON (l.ref_type = 'invoice' AND l.ref_id = inv.id)
+      LEFT JOIN bank_accounts ba ON (l.account = ('bank:' || ba.id))
+      WHERE l.business_id = ?
+        AND $accountClause
+        AND l.date >= ? AND l.date <= ?
+      ORDER BY l.date DESC, l.id DESC
+    ''', [businessId, startIso, endIso]);
+
+    final moneyInList = <CashflowEntry>[];
+    final moneyOutList = <CashflowEntry>[];
+    int totalMoneyIn = 0;
+    int totalMoneyOut = 0;
+
+    for (final r in rows) {
+      final debit = (r['debit'] as num?)?.toInt() ?? 0;
+      final credit = (r['credit'] as num?)?.toInt() ?? 0;
+      if (debit == 0 && credit == 0) continue;
+
+      final isMoneyIn = debit > 0;
+      final amount = isMoneyIn ? debit : credit;
+      final refType = r['ref_type'] as String?;
+      final note = r['note'] as String?;
+      final paymentParty = (r['payment_party_name'] as String?)?.trim();
+      final invoiceCust = (r['invoice_customer_name'] as String?)?.trim();
+      final expenseVendor = (r['expense_vendor'] as String?)?.trim();
+      final expenseCat = (r['expense_category'] as String?)?.trim();
+      final bankName = (r['bank_name'] as String?)?.trim();
+      final accountStr = r['account'] as String? ?? 'cash';
+      final paymentType = r['payment_type'] as String?;
+
+      String partyName;
+      if (paymentParty != null && paymentParty.isNotEmpty) {
+        partyName = paymentParty;
+      } else if (invoiceCust != null && invoiceCust.isNotEmpty) {
+        partyName = invoiceCust;
+      } else if (expenseVendor != null && expenseVendor.isNotEmpty) {
+        partyName = expenseVendor;
+      } else if (refType == 'opening' || (note != null && note.toLowerCase().contains('opening balance'))) {
+        partyName = 'Opening Balance';
+      } else if (note != null && note.trim().isNotEmpty) {
+        partyName = note.trim();
+      } else if (expenseCat != null && expenseCat.isNotEmpty) {
+        partyName = expenseCat;
+      } else {
+        partyName = accountStr == 'cash' ? 'Cash in Hand' : (bankName ?? 'Bank Account');
+      }
+
+      String txType;
+      if (refType == 'invoice') {
+        txType = 'Sales';
+      } else if (refType == 'purchase' || expenseCat == 'Purchase') {
+        txType = 'Purchase';
+      } else if (refType == 'expense' || paymentType == 'expense') {
+        txType = 'Expense';
+      } else if (refType == 'payment') {
+        if (paymentType == 'in') {
+          txType = 'Sales';
+        } else if (paymentType == 'out') {
+          txType = 'Payment Out';
+        } else {
+          txType = isMoneyIn ? 'Sales' : 'Payment Out';
+        }
+      } else if (refType == 'transfer' || (note != null && note.toLowerCase().contains('transfer'))) {
+        txType = 'Transfer';
+      } else if (refType == 'opening') {
+        txType = 'Opening Balance';
+      } else {
+        txType = isMoneyIn ? 'Sales' : 'Expense';
+      }
+
+      final displayAccount = accountStr == 'cash'
+          ? 'Cash'
+          : (bankName != null && bankName.isNotEmpty ? bankName : 'Bank');
+
+      final entry = CashflowEntry(
+        id: (r['id'] as num).toInt(),
+        date: r['date'] as String? ?? todayIso(),
+        partyName: partyName,
+        transactionType: txType,
+        amount: amount,
+        isMoneyIn: isMoneyIn,
+        account: accountStr,
+        accountDisplayName: displayAccount,
+        note: note,
+        refType: refType,
+        refId: (r['ref_id'] as num?)?.toInt(),
+      );
+
+      if (isMoneyIn) {
+        moneyInList.add(entry);
+        totalMoneyIn += amount;
+      } else {
+        moneyOutList.add(entry);
+        totalMoneyOut += amount;
+      }
+    }
+
+    final closingCash = openingCash + totalMoneyIn - totalMoneyOut;
+
+    return CashflowReportData(
+      openingCash: openingCash,
+      moneyIn: totalMoneyIn,
+      moneyOut: totalMoneyOut,
+      closingCash: closingCash,
+      moneyInList: moneyInList,
+      moneyOutList: moneyOutList,
+    );
   }
 }
 

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:share_plus/share_plus.dart';
 
+import '../../core/gst_reports_service.dart';
 import '../../core/models.dart';
 import '../../core/money.dart';
 import '../../core/session.dart';
@@ -13,10 +14,14 @@ class Gstr3bScreen extends StatefulWidget {
     super.key,
     this.summary,
     this.period = 'Current Month',
+    this.fromDate,
+    this.toDate,
   });
 
   final GstTaxSummary? summary;
   final String period;
+  final DateTime? fromDate;
+  final DateTime? toDate;
 
   @override
   State<Gstr3bScreen> createState() => _Gstr3bScreenState();
@@ -25,6 +30,7 @@ class Gstr3bScreen extends StatefulWidget {
 class _Gstr3bScreenState extends State<Gstr3bScreen> {
   bool loading = true;
   Gstr3bSummary? gstr3b;
+  Business? business;
 
   @override
   void initState() {
@@ -38,15 +44,49 @@ class _Gstr3bScreenState extends State<Gstr3bScreen> {
     setState(() => loading = true);
 
     try {
-      final s = await Repository.instance.getGstr3bData(bizId, period: widget.period);
+      final b = await Repository.instance.getBusiness(bizId);
+      DateTime? from = widget.fromDate;
+      DateTime? to = widget.toDate;
+      if (from == null && to == null) {
+        final now = DateTime.now();
+        if (widget.period == 'This Month' || widget.period == 'Current Month') {
+          from = DateTime(now.year, now.month, 1);
+          to = DateTime(now.year, now.month + 1, 0);
+        } else if (widget.period == 'Last Month') {
+          from = DateTime(now.year, now.month - 1, 1);
+          to = DateTime(now.year, now.month, 0);
+        } else if (widget.period == 'This Quarter') {
+          final qStartMonth = ((now.month - 1) ~/ 3) * 3 + 1;
+          from = DateTime(now.year, qStartMonth, 1);
+          to = DateTime(now.year, qStartMonth + 3, 0);
+        }
+      }
+      final s = await Repository.instance.getGstr3bData(
+        bizId,
+        period: widget.period,
+        from: from,
+        to: to,
+      );
       if (!mounted) return;
       setState(() {
+        business = b;
         gstr3b = s;
         loading = false;
       });
     } catch (_) {
       if (mounted) setState(() => loading = false);
     }
+  }
+
+  void _openExportModal() {
+    final b = business;
+    if (b == null) return;
+    showGstExportModal(
+      context: context,
+      returnType: GstReturnType.gstr3b,
+      business: b,
+      periodLabel: widget.period,
+    );
   }
 
   void _shareWithCa() {
@@ -84,9 +124,23 @@ class _Gstr3bScreenState extends State<Gstr3bScreen> {
       appBar: AppBar(
         title: const Text('GSTR-3B Monthly Return', style: TextStyle(fontWeight: FontWeight.w800)),
         actions: [
+          Padding(
+            padding: const EdgeInsets.only(right: 6),
+            child: FilledButton.icon(
+              style: FilledButton.styleFrom(
+                backgroundColor: StitchColors.primary,
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+              ),
+              onPressed: business != null ? _openExportModal : null,
+              icon: const Icon(Icons.file_download_rounded, size: 16),
+              label: const Text('Export GSTR-3B', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+            ),
+          ),
           IconButton(
             tooltip: 'Share with CA',
-            icon: const Icon(Icons.share_outlined, color: StitchColors.primary),
+            icon: const Icon(Icons.share_outlined, color: StitchColors.textSecondary),
             onPressed: _shareWithCa,
           ),
         ],

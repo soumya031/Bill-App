@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../core/dates.dart';
 import '../core/money.dart';
 import '../theme/stitch_theme.dart';
+export '../features/reports/date_filter_bar.dart';
 
 Color statusColor(String status) {
   switch (status) {
@@ -67,15 +68,18 @@ class AppCard extends StatelessWidget {
   final EdgeInsetsGeometry padding;
   final Widget child;
   @override
-  Widget build(BuildContext context) => Container(
-        width: double.infinity,
-        padding: padding,
-        decoration: BoxDecoration(
-          color: StitchColors.background,
+  Widget build(BuildContext context) => Material(
+        color: StitchColors.background,
+        shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: StitchColors.outline),
+          side: const BorderSide(color: StitchColors.outline),
         ),
-        child: child,
+        clipBehavior: Clip.antiAlias,
+        child: Container(
+          width: double.infinity,
+          padding: padding,
+          child: child,
+        ),
       );
 }
 
@@ -216,11 +220,14 @@ class AppTextField extends StatelessWidget {
     this.keyboardType,
     this.prefixText,
     this.icon,
+    this.suffix,
     this.obscure = false,
+    this.autofocus = false,
     this.validator,
     this.maxLines = 1,
     this.onSubmitted,
     this.onChanged,
+    this.scrollPadding = const EdgeInsets.all(20.0),
   });
   final TextEditingController controller;
   final String label;
@@ -228,17 +235,22 @@ class AppTextField extends StatelessWidget {
   final TextInputType? keyboardType;
   final String? prefixText;
   final IconData? icon;
+  final Widget? suffix;
   final bool obscure;
+  final bool autofocus;
   final String? Function(String?)? validator;
   final int maxLines;
   final ValueChanged<String>? onSubmitted;
   final ValueChanged<String>? onChanged;
+  final EdgeInsets scrollPadding;
   @override
   Widget build(BuildContext context) => TextFormField(
         controller: controller,
+        autofocus: autofocus,
         obscureText: obscure,
         keyboardType: keyboardType,
         maxLines: maxLines,
+        scrollPadding: scrollPadding,
         onFieldSubmitted: onSubmitted,
         onChanged: onChanged,
         inputFormatters: keyboardType == TextInputType.number
@@ -249,6 +261,7 @@ class AppTextField extends StatelessWidget {
           hintText: hint,
           prefixText: prefixText,
           prefixIcon: icon == null ? null : Icon(icon, size: 20),
+          suffixIcon: suffix,
         ),
         validator: validator,
       );
@@ -414,44 +427,280 @@ class InitialsAvatar extends StatelessWidget {
 }
 
 OverlayEntry? _activeMessage;
+Timer? _activeTimer;
 
 /// Shown in the root overlay, not via ScaffoldMessenger: a SnackBar raised from
-/// inside a bottom sheet or dialog is painted behind it and never seen.
-void showAppMessage(BuildContext context, String message, {bool error = false}) {
-  final overlay = Overlay.maybeOf(context, rootOverlay: true);
-  if (overlay == null) return;
-  _activeMessage?.remove();
-  _activeMessage = null;
-  final entry = OverlayEntry(
-    builder: (context) => Positioned(
+enum NotificationType { success, info, warning, error }
+
+class TopNotificationBanner extends StatefulWidget {
+  final String message;
+  final String? title;
+  final NotificationType type;
+  final VoidCallback onDismiss;
+  final VoidCallback? onTap;
+  final IconData? icon;
+
+  const TopNotificationBanner({
+    super.key,
+    required this.message,
+    this.title,
+    this.type = NotificationType.info,
+    required this.onDismiss,
+    this.onTap,
+    this.icon,
+  });
+
+  @override
+  State<TopNotificationBanner> createState() => _TopNotificationBannerState();
+}
+
+class _TopNotificationBannerState extends State<TopNotificationBanner>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  late final Animation<Offset> _offsetAnimation;
+  late final Animation<double> _fadeAnimation;
+  final Key _dismissKey = UniqueKey();
+  bool _isDismissing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 320),
+    );
+    _offsetAnimation = Tween<Offset>(
+      begin: const Offset(0, -0.6),
+      end: Offset.zero,
+    ).animate(CurvedAnimation(parent: _controller, curve: Curves.easeOutBack));
+    _fadeAnimation = CurvedAnimation(parent: _controller, curve: Curves.easeOut);
+    _controller.forward();
+  }
+
+  void _dismiss() {
+    if (_isDismissing) return;
+    _isDismissing = true;
+    _controller.reverse().then((_) {
+      if (mounted) widget.onDismiss();
+    });
+  }
+
+  @override
+  void dispose() {
+    _controller.stop();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final topPadding = MediaQuery.of(context).padding.top;
+    final Color bgColor;
+    final Color borderColor;
+    final Color iconColor;
+    final IconData defaultIcon;
+
+    switch (widget.type) {
+      case NotificationType.success:
+        bgColor = const Color(0xFF0F172A);
+        borderColor = const Color(0xFF10B981);
+        iconColor = const Color(0xFF10B981);
+        defaultIcon = Icons.check_circle_rounded;
+        break;
+      case NotificationType.warning:
+        bgColor = const Color(0xFF1C1917);
+        borderColor = const Color(0xFFF59E0B);
+        iconColor = const Color(0xFFF59E0B);
+        defaultIcon = Icons.warning_amber_rounded;
+        break;
+      case NotificationType.error:
+        bgColor = const Color(0xFF1C1917);
+        borderColor = const Color(0xFFEF4444);
+        iconColor = const Color(0xFFEF4444);
+        defaultIcon = Icons.error_outline_rounded;
+        break;
+      case NotificationType.info:
+        bgColor = const Color(0xFF0F172A);
+        borderColor = const Color(0xFF3B82F6);
+        iconColor = const Color(0xFF3B82F6);
+        defaultIcon = Icons.info_outline_rounded;
+        break;
+    }
+
+    return Positioned(
+      top: topPadding + 8,
       left: 16,
       right: 16,
-      bottom: MediaQuery.of(context).padding.bottom + 20,
-      child: IgnorePointer(
-        child: Material(
-          color: error ? StitchColors.error : StitchColors.textPrimary,
-          borderRadius: BorderRadius.circular(10),
-          elevation: 6,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-            child: Text(message,
-                style: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w600)),
+      child: SlideTransition(
+        position: _offsetAnimation,
+        child: FadeTransition(
+          opacity: _fadeAnimation,
+          child: Dismissible(
+            key: _dismissKey,
+            direction: DismissDirection.up,
+            onDismissed: (_) => widget.onDismiss(),
+            child: Material(
+              color: Colors.transparent,
+              elevation: 8,
+              shadowColor: Colors.black.withValues(alpha: 0.35),
+              borderRadius: BorderRadius.circular(14),
+              child: InkWell(
+                onTap: () {
+                  if (widget.onTap != null) {
+                    widget.onTap!();
+                    _dismiss();
+                  } else {
+                    _dismiss();
+                  }
+                },
+                borderRadius: BorderRadius.circular(14),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                  decoration: BoxDecoration(
+                    color: bgColor,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: borderColor.withValues(alpha: 0.65), width: 1.2),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(7),
+                        decoration: BoxDecoration(
+                          color: iconColor.withValues(alpha: 0.18),
+                          shape: BoxShape.circle,
+                        ),
+                        child: Icon(widget.icon ?? defaultIcon, color: iconColor, size: 20),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (widget.title != null) ...[
+                              Text(
+                                widget.title!,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                            ],
+                            Text(
+                              widget.message,
+                              style: TextStyle(
+                                color: Colors.white.withValues(alpha: 0.92),
+                                fontSize: 12.5,
+                                fontWeight: widget.title != null ? FontWeight.normal : FontWeight.w600,
+                              ),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      InkWell(
+                        onTap: _dismiss,
+                        borderRadius: BorderRadius.circular(12),
+                        child: Padding(
+                          padding: const EdgeInsets.all(4),
+                          child: Icon(Icons.close_rounded, color: Colors.white.withValues(alpha: 0.6), size: 18),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Display a top-anchored animated notification banner on the root overlay.
+void showAppMessage(
+  BuildContext context,
+  String message, {
+  bool error = false,
+  bool warning = false,
+  String? title,
+  VoidCallback? onTap,
+  IconData? icon,
+  Duration? duration,
+}) {
+  final overlay = Overlay.maybeOf(context, rootOverlay: true);
+  if (overlay == null) return;
+  _activeTimer?.cancel();
+  _activeTimer = null;
+  if (_activeMessage != null) {
+    try {
+      if (_activeMessage!.mounted) {
+        _activeMessage!.remove();
+      }
+    } catch (_) {}
+    _activeMessage = null;
+  }
+
+  final type = error
+      ? NotificationType.error
+      : (warning ? NotificationType.warning : NotificationType.success);
+
+  final displayDuration = duration ??
+      (error || warning
+          ? const Duration(milliseconds: 5000)
+          : const Duration(milliseconds: 3500));
+
+  late final OverlayEntry entry;
+  entry = OverlayEntry(
+    builder: (context) => TopNotificationBanner(
+      message: message,
+      title: title,
+      type: type,
+      onTap: onTap,
+      icon: icon,
+      onDismiss: () {
+        if (_activeMessage == entry) {
+          _activeTimer?.cancel();
+          _activeTimer = null;
+          _activeMessage = null;
+        }
+        try {
+          if (entry.mounted) {
+            entry.remove();
+          }
+        } catch (_) {}
+      },
     ),
   );
   _activeMessage = entry;
-  overlay.insert(entry);
-  Timer(const Duration(seconds: 3), () {
+  try {
+    overlay.insert(entry);
+  } catch (_) {
+    return;
+  }
+  _activeTimer = Timer(displayDuration, () {
     if (_activeMessage == entry) {
-      entry.remove();
       _activeMessage = null;
+      _activeTimer = null;
     }
+    try {
+      if (entry.mounted) {
+        entry.remove();
+      }
+    } catch (_) {}
   });
 }
 
-InputDecoration inputDecoration(String label) => InputDecoration(labelText: label);
+InputDecoration inputDecoration(String label, {String? hint}) => InputDecoration(
+      labelText: label,
+      hintText: hint,
+    );
 
 String initialsOf(String name) {
   final names = name.trim().split(RegExp(r'\s+'));

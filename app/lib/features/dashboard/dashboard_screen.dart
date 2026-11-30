@@ -6,6 +6,7 @@ import '../../core/money.dart';
 import '../../core/session.dart';
 import '../../data/repositories.dart';
 import '../../sync/sync_engine.dart';
+import '../../sync/sync_badge.dart';
 import '../../theme/stitch_theme.dart';
 import '../../utils/widgets.dart';
 import '../customers/customer_form.dart';
@@ -16,18 +17,30 @@ import '../purchases/purchase_builder_screen.dart';
 import '../purchases/purchase_order_builder_screen.dart';
 import '../sales/delivery_challan_builder_screen.dart';
 import '../sales/invoice_builder_screen.dart';
+import '../orders/orders_screen.dart';
 import '../sales/quotation_builder_screen.dart';
+import '../sales/quotation_detail_screen.dart';
 import '../sales/sales_order_builder_screen.dart';
+import '../returns/note_builder_screen.dart';
+import '../../core/subscription_service.dart';
+import '../subscription/upgrade_paywall_sheet.dart';
+import '../sales/delivery_challan_detail_screen.dart';
 import '../sales/invoice_detail_screen.dart';
+import '../sales/invoice_list_tab.dart';
+import '../purchases/purchase_detail_screen.dart';
 import '../suppliers/supplier_form.dart';
 import '../search/search_screen.dart';
 import '../reports/reports_menu_screen.dart';
 import '../banking/cash_bank_hub_screen.dart';
 import '../gst/gst_center_screen.dart';
 import '../shell/business_switcher_sheet.dart';
+import '../../core/dates.dart';
 import '../../l10n/app_localizations.dart';
+import '../../finance/stock_moves_screen.dart';
 import 'payables_screen.dart';
 import 'receivables_screen.dart';
+import '../../core/restock_notification_service.dart';
+import '../inventory/restock_price_update_sheet.dart';
 
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({super.key, this.onSwitchTab, this.onDataChanged});
@@ -48,9 +61,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
   int out = 0;
   int overdueCount = 0;
   int overdueAmount = 0;
+  int nearExpiryCount = 0;
+  int pendingRestockCount = 0;
   ReceivablesSummary? receivables;
   PayablesSummary? payables;
   String snapshotTimeframe = 'Today';
+  DateTimeRange? customDateRange;
   TrendInfo salesTrend = const TrendInfo(percent: 0, isNegative: false, formatted: '0.0%');
   TrendInfo purchasesTrend = const TrendInfo(percent: 0, isNegative: false, formatted: '0.0%');
   TrendInfo expensesTrend = const TrendInfo(percent: 0, isNegative: false, formatted: '0.0%');
@@ -63,14 +79,34 @@ class _DashboardScreenState extends State<DashboardScreen> {
     final businessId = session.businessId;
     if (businessId == null) return;
     final repo = Repository.instance;
-    final perf = await repo.dashboardPerformance(businessId, snapshotTimeframe);
-    final recents = await repo.recentTransactions(businessId, limit: 5);
-    final biz = await repo.getBusiness(businessId);
-    final lowCount = await repo.lowStockCount(businessId);
-    final outCount = await repo.outOfStockCount(businessId);
-    final overdueSummary = await repo.overdueInvoicesSummary(businessId);
-    final recSummary = await repo.receivablesSummary(businessId);
-    final paySummary = await repo.payablesSummary(businessId);
+    final results = await Future.wait([
+      repo.dashboardPerformance(
+        businessId,
+        snapshotTimeframe,
+        customStart: customDateRange?.start,
+        customEnd: customDateRange?.end,
+      ),
+      repo.recentTransactions(businessId, limit: 5),
+      repo.getBusiness(businessId),
+      repo.lowStockCount(businessId),
+      repo.outOfStockCount(businessId),
+      repo.overdueInvoicesSummary(businessId),
+      repo.receivablesSummary(businessId),
+      repo.payablesSummary(businessId),
+      repo.nearExpiryProductsCount(businessId),
+      RestockNotificationService.instance.getPendingCount(businessId),
+    ]);
+
+    final perf = results[0] as DashboardPerformance;
+    final recents = results[1] as List<TransactionRecord>;
+    final biz = results[2] as Business?;
+    final lowCount = results[3] as int;
+    final outCount = results[4] as int;
+    final overdueSummary = results[5] as (int, int);
+    final recSummary = results[6] as ReceivablesSummary;
+    final paySummary = results[7] as PayablesSummary;
+    final nearExpCount = results[8] as int;
+    final pendingRestocks = results[9] as int;
 
     await SyncEngine.instance.refreshPending();
     if (!mounted) return;
@@ -90,8 +126,61 @@ class _DashboardScreenState extends State<DashboardScreen> {
       out = outCount;
       overdueCount = overdueSummary.$1;
       overdueAmount = overdueSummary.$2;
+      nearExpiryCount = nearExpCount;
+      pendingRestockCount = pendingRestocks;
       receivables = recSummary;
       payables = paySummary;
+    });
+    _checkAndShowProactiveAlerts();
+  }
+
+  bool _alertShownThisSession = false;
+
+  void _checkAndShowProactiveAlerts() {
+    if (_alertShownThisSession || !mounted) return;
+    _alertShownThisSession = true;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      try {
+        if (nearExpiryCount > 0) {
+          showAppMessage(
+            context,
+            '$nearExpiryCount ${nearExpiryCount == 1 ? "product is" : "products are"} expiring soon. Tap to review batches.',
+            title: 'Near Expiry Alert',
+            warning: true,
+            icon: Icons.event_busy_rounded,
+            onTap: _showNearExpirySheet,
+          );
+        } else if (low > 0) {
+          showAppMessage(
+            context,
+            '$low ${low == 1 ? "item has" : "items have"} reached minimum reorder level.',
+            title: 'Low Stock Alert',
+            warning: true,
+            icon: Icons.warning_amber_rounded,
+            onTap: _showLowStockSheet,
+          );
+        } else if (pendingRestockCount > 0) {
+          showAppMessage(
+            context,
+            '$pendingRestockCount newly received restocked ${pendingRestockCount == 1 ? "item needs" : "items need"} price and expiry review.',
+            title: 'Restock Review Pending',
+            warning: true,
+            icon: Icons.price_change_outlined,
+            onTap: () async {
+              final session = context.read<Session>();
+              final bizId = session.businessId;
+              if (bizId != null) {
+                await RestockPriceUpdateSheet.showPending(context, businessId: bizId);
+                await _load();
+              }
+            },
+          );
+        }
+      } catch (e) {
+        debugPrint('[Dashboard] Proactive alert warning suppressed: $e');
+      }
     });
   }
 
@@ -100,7 +189,46 @@ class _DashboardScreenState extends State<DashboardScreen> {
     final businessId = session.businessId;
     if (businessId == null) return;
     final repo = Repository.instance;
-    final perf = await repo.dashboardPerformance(businessId, tf);
+
+    DateTime? cStart;
+    DateTime? cEnd;
+    DateTimeRange? pickedRange;
+
+    if (tf == 'Custom Range') {
+      final now = DateTime.now();
+      pickedRange = await showDateRangePicker(
+        context: context,
+        firstDate: DateTime(2020),
+        lastDate: now.add(const Duration(days: 365)),
+        initialDateRange: customDateRange ??
+            DateTimeRange(
+              start: now.subtract(const Duration(days: 6)),
+              end: now,
+            ),
+        helpText: 'Select Custom Date Range',
+        builder: (context, child) {
+          return Theme(
+            data: Theme.of(context).copyWith(
+              colorScheme: Theme.of(context).colorScheme.copyWith(
+                    primary: StitchColors.primary,
+                    onPrimary: Colors.white,
+                  ),
+            ),
+            child: child!,
+          );
+        },
+      );
+      if (pickedRange == null) return;
+      cStart = pickedRange.start;
+      cEnd = pickedRange.end;
+    }
+
+    final perf = await repo.dashboardPerformance(
+      businessId,
+      tf,
+      customStart: cStart,
+      customEnd: cEnd,
+    );
     if (!mounted) return;
     setState(() {
       totals = perf.totals;
@@ -113,10 +241,29 @@ class _DashboardScreenState extends State<DashboardScreen> {
       salesHistory = perf.salesHistory;
       profitHistory = perf.profitHistory;
       snapshotTimeframe = tf;
+      if (tf == 'Custom Range') {
+        customDateRange = pickedRange;
+      } else {
+        customDateRange = null;
+      }
     });
   }
 
   Future<void> _showLowStockSheet() async {
+    if (!SubscriptionService.instance.canAccessLowStockAlert) {
+      UpgradePaywallSheet.show(
+        context,
+        featureName: 'Low Stock Alert & Inventory Reorder',
+        description: 'Automatic minimum stock threshold alerts and restock order warnings.',
+        requiredTier: SubscriptionTier.silver,
+        bulletPoints: const [
+          'Automatic low stock warnings and alerts',
+          'Fast 1-tap reordering directly into purchase orders',
+          'Available on Silver, Gold, and Business Pro plans',
+        ],
+      );
+      return;
+    }
     final session = context.read<Session>();
     final businessId = session.businessId;
     if (businessId == null) return;
@@ -366,6 +513,165 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
+  Future<void> _showNearExpirySheet() async {
+    if (!SubscriptionService.instance.canAccessNearExpiryAlert) {
+      UpgradePaywallSheet.show(
+        context,
+        featureName: 'Near Expiry Alerts & Inventory Management',
+        description: 'Track perishable batches, upcoming expiries, and prevent sales of outdated stock.',
+        requiredTier: SubscriptionTier.gold,
+        bulletPoints: const [
+          'Proactive notifications for goods expiring soon',
+          'Automatic warning prevention during sales invoicing',
+          'Available on Gold and Business Pro plans',
+        ],
+      );
+      return;
+    }
+    final session = context.read<Session>();
+    final businessId = session.businessId;
+    if (businessId == null) return;
+    final items = await Repository.instance.nearExpiryProducts(businessId);
+    if (!mounted) return;
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+      builder: (ctx) => DraggableScrollableSheet(
+        initialChildSize: 0.65,
+        minChildSize: 0.4,
+        maxChildSize: 0.88,
+        expand: false,
+        builder: (ctx, scroll) => Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(child: Container(width: 40, height: 4, decoration: BoxDecoration(color: Colors.grey.shade300, borderRadius: BorderRadius.circular(2)))),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(color: const Color(0xFFD97706).withValues(alpha: 0.15), shape: BoxShape.circle),
+                    child: const Icon(Icons.event_busy_rounded, color: Color(0xFFD97706), size: 22),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text('Near Expiry Products', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+                        Text('${items.length} ${items.length == 1 ? "product needs" : "products need"} attention before expiry', style: const TextStyle(fontSize: 12, color: StitchColors.textSecondary)),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              Expanded(
+                child: items.isEmpty
+                    ? const Center(child: Text('No products near expiry.'))
+                    : ListView.separated(
+                        controller: scroll,
+                        itemCount: items.length,
+                        separatorBuilder: (_, __) => const Divider(height: 1),
+                        itemBuilder: (ctx, i) {
+                          final p = items[i];
+                          final expDate = parseIso(p.expiryDate);
+                          final isExpired = expDate != null && expDate.isBefore(today);
+                          final diffDays = expDate != null ? expDate.difference(today).inDays : 0;
+
+                          final Color badgeColor;
+                          final Color badgeBg;
+                          final String badgeText;
+
+                          if (isExpired) {
+                            badgeColor = Colors.red.shade900;
+                            badgeBg = Colors.red.shade100;
+                            badgeText = 'Expired (${displayDate(p.expiryDate)})';
+                          } else if (diffDays == 0) {
+                            badgeColor = Colors.deepOrange.shade900;
+                            badgeBg = Colors.deepOrange.shade100;
+                            badgeText = 'Expires Today';
+                          } else if (diffDays == 1) {
+                            badgeColor = Colors.amber.shade900;
+                            badgeBg = Colors.amber.shade100;
+                            badgeText = 'Expires Tomorrow';
+                          } else {
+                            badgeColor = Colors.amber.shade900;
+                            badgeBg = Colors.amber.shade100;
+                            badgeText = 'In $diffDays days (${displayDate(p.expiryDate)})';
+                          }
+
+                          return ListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: Text(p.name, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+                            subtitle: Text('SKU: ${p.sku ?? "—"} • Stock: ${p.stock} ${p.unit} • ₹${formatPaise(p.salePrice)}'),
+                            trailing: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                              decoration: BoxDecoration(color: badgeBg, borderRadius: BorderRadius.circular(6)),
+                              child: Text(
+                                badgeText,
+                                style: TextStyle(color: badgeColor, fontWeight: FontWeight.w700, fontSize: 11),
+                              ),
+                            ),
+                            onTap: () {
+                              Navigator.pop(ctx);
+                              if (p.id != null) {
+                                Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (_) => StockMovesScreen(productId: p.id!),
+                                  ),
+                                ).then((_) => _load());
+                              }
+                            },
+                          );
+                        },
+                      ),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      icon: const Icon(Icons.inventory_2_outlined, size: 18),
+                      label: const Text('Manage Items'),
+                      onPressed: () {
+                        Navigator.pop(ctx);
+                        widget.onSwitchTab?.call(2);
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: FilledButton.icon(
+                      icon: const Icon(Icons.add_shopping_cart_rounded, size: 18),
+                      label: const Text('Sell Stock'),
+                      onPressed: () {
+                        Navigator.pop(ctx);
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => const InvoiceBuilderScreen(),
+                          ),
+                        ).then((_) => _load());
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   void _openNotificationsSheet() {
     final pendingSync = SyncEngine.instance.pendingCount;
     showModalBottomSheet<void>(
@@ -412,6 +718,18 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   _showOutOfStockSheet();
                 },
               ),
+            if (nearExpiryCount > 0)
+              _NotificationItemTile(
+                icon: Icons.event_busy_rounded,
+                color: const Color(0xFFD97706),
+                title: 'Near Expiry Alert',
+                subtitle: '$nearExpiryCount products are expiring within 30 days or expired',
+                actionLabel: 'View Products',
+                onAction: () {
+                  Navigator.pop(ctx);
+                  _showNearExpirySheet();
+                },
+              ),
             if (overdueCount > 0)
               _NotificationItemTile(
                 icon: Icons.access_time_rounded,
@@ -433,12 +751,37 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 actionLabel: 'Sync Now',
                 onAction: () async {
                   Navigator.pop(ctx);
-                  await SyncEngine.instance.syncNow();
+                  await SyncEngine.instance.syncNow(force: true);
                   await _load();
-                  if (mounted) showAppMessage(context, 'Sync triggered');
+                  if (mounted) {
+                    final sync = SyncEngine.instance;
+                    if (sync.lastError != null) {
+                      showAppMessage(context, 'Sync error: ${sync.lastError}', error: true);
+                    } else {
+                      final summary = sync.lastSyncResultSummary ?? 'Up to date';
+                      showAppMessage(context, 'Cloud sync complete: $summary');
+                    }
+                  }
                 },
               ),
-            if (low == 0 && out == 0 && overdueCount == 0 && pendingSync == 0)
+            if (pendingRestockCount > 0)
+              _NotificationItemTile(
+                icon: Icons.price_change_outlined,
+                color: const Color(0xFF0D9488),
+                title: 'New Stock Price & Expiry Review',
+                subtitle: '$pendingRestockCount restocked items require selling price or expiry review',
+                actionLabel: 'Review & Set',
+                onAction: () async {
+                  final session = context.read<Session>();
+                  final bizId = session.businessId;
+                  Navigator.pop(ctx);
+                  if (bizId != null) {
+                    await RestockPriceUpdateSheet.showPending(context, businessId: bizId);
+                    await _load();
+                  }
+                },
+              ),
+            if (low == 0 && out == 0 && nearExpiryCount == 0 && overdueCount == 0 && pendingSync == 0 && pendingRestockCount == 0)
               Container(
                 padding: const EdgeInsets.all(20),
                 decoration: BoxDecoration(color: Colors.green.shade50, borderRadius: BorderRadius.circular(14)),
@@ -468,13 +811,42 @@ class _DashboardScreenState extends State<DashboardScreen> {
   @override
   void initState() {
     super.initState();
+    RestockNotificationService.instance.addListener(_onRestockChanged);
     _load();
+  }
+
+  void _onRestockChanged() {
+    if (mounted) {
+      _load();
+    }
+  }
+
+  @override
+  void dispose() {
+    RestockNotificationService.instance.removeListener(_onRestockChanged);
+    super.dispose();
   }
 
   void _quick(String action) {
     final session = context.read<Session>();
     if (action == 'Reports' && !session.can('view_reports')) {
-      showAppMessage(context, 'Access Denied', error: true);
+      showAppMessage(context, 'Access Denied: Reports are restricted.', error: true);
+      return;
+    }
+    if ((action == 'Purchase' || action == 'Purchase Order' || action == 'Supplier' || action == 'Expense' || action.startsWith('Expense:')) && !session.canViewCosts) {
+      showAppMessage(context, 'Access Restricted: You do not have permission to manage purchases or expenses.', error: true);
+      return;
+    }
+    if (action == 'Cash & Bank' && !session.canViewBankBalances) {
+      showAppMessage(context, 'Access Restricted: You do not have permission to view cash and bank balances.', error: true);
+      return;
+    }
+    if (action == 'Product' && !session.canManageInventory) {
+      showAppMessage(context, 'Access Restricted: You do not have permission to edit catalog.', error: true);
+      return;
+    }
+    if ((action == 'New Sale' || action == 'Quotation' || action == 'Estimate' || action == 'Sales Order') && !session.canCreateSales) {
+      showAppMessage(context, 'Access Restricted: You do not have permission to create sales.', error: true);
       return;
     }
     final businessId = session.businessId!;
@@ -482,6 +854,20 @@ class _DashboardScreenState extends State<DashboardScreen> {
     Future<void> onDone() async {
       await _load();
       widget.onDataChanged?.call();
+    }
+
+    if (action.startsWith('Expense:')) {
+      final category = action.substring('Expense:'.length);
+      showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        builder: (_) => ExpenseFormSheet(
+          onSaved: onDone,
+          businessId: businessId,
+          initialCategory: category,
+        ),
+      );
+      return;
     }
 
     switch (action) {
@@ -505,32 +891,175 @@ class _DashboardScreenState extends State<DashboardScreen> {
             .push(MaterialPageRoute(
                 builder: (_) => const PurchaseBuilderScreen()))
             .then((_) => onDone());
+      case 'Quotation':
       case 'Estimate':
+        if (!SubscriptionService.instance.canAccessEstimates) {
+          UpgradePaywallSheet.show(
+            context,
+            featureName: 'Estimates & Quotations',
+            description: 'Create and send professional estimates and quotations. Available on Starter and above.',
+            requiredTier: SubscriptionTier.starter,
+            bulletPoints: const [
+              'Create professional Estimates & Quotations',
+              'Convert estimates to sales bills in 1 tap',
+              'Sales & Purchase Returns (Credit/Debit Notes)',
+              'Unlimited Sales & Purchase Bills',
+            ],
+          );
+          return;
+        }
         nav
             .push(MaterialPageRoute(
                 builder: (_) => const QuotationBuilderScreen()))
             .then((_) => onDone());
+      case 'Order':
+      case 'Orders':
+        if (!SubscriptionService.instance.canAccessSalesOrders) {
+          UpgradePaywallSheet.show(
+            context,
+            featureName: 'Orders Management',
+            description: 'Sales and Purchase orders management is available on Silver and higher plans.',
+            requiredTier: SubscriptionTier.silver,
+            bulletPoints: const [
+              'Sales & Purchase Orders lifecycle',
+              'Delivery Challans & Dispatch slips',
+              'E-Way Bill & E-Invoice integration',
+              'Multi-device sync',
+            ],
+          );
+          return;
+        }
+        nav
+            .push(MaterialPageRoute(
+                builder: (_) => const OrdersScreen()))
+            .then((_) => onDone());
       case 'Sales Order':
+        if (!SubscriptionService.instance.canAccessSalesOrders) {
+          UpgradePaywallSheet.show(
+            context,
+            featureName: 'Sales Orders',
+            description: 'Booking Sales Orders is available on Silver and higher plans.',
+            requiredTier: SubscriptionTier.silver,
+            bulletPoints: const [
+              'Sales Orders with auto inventory booking',
+              'Delivery Challan integration',
+              'E-Way Bill & E-Invoice integration',
+              'Multi-device sync',
+            ],
+          );
+          return;
+        }
         nav
             .push(MaterialPageRoute(
                 builder: (_) => const SalesOrderBuilderScreen()))
             .then((_) => onDone());
       case 'Purchase Order':
+        if (!SubscriptionService.instance.canAccessPurchaseOrders) {
+          UpgradePaywallSheet.show(
+            context,
+            featureName: 'Purchase Orders',
+            description: 'Purchase Orders are available on Silver and higher plans.',
+            requiredTier: SubscriptionTier.silver,
+            bulletPoints: const [
+              'Issue Purchase Orders to suppliers',
+              'Auto convert PO to purchase bill upon delivery',
+              'Track supplier order fulfillment',
+              'Multi-device sync',
+            ],
+          );
+          return;
+        }
         nav
             .push(MaterialPageRoute(
                 builder: (_) => const PurchaseOrderBuilderScreen()))
             .then((_) => onDone());
       case 'Challan':
+        if (!SubscriptionService.instance.canAccessDeliveryChallans) {
+          UpgradePaywallSheet.show(
+            context,
+            featureName: 'Delivery Challans',
+            description: 'Delivery Challans and goods dispatch notes are available on Silver and higher plans.',
+            requiredTier: SubscriptionTier.silver,
+            bulletPoints: const [
+              'Delivery Challans & Dispatch slips',
+              'Convert challan to tax invoice in 1 click',
+              'E-Way Bill integration',
+              'Multi-device sync',
+            ],
+          );
+          return;
+        }
         nav
             .push(MaterialPageRoute(
                 builder: (_) => const DeliveryChallanBuilderScreen()))
+            .then((_) => onDone());
+      case 'Credit Note':
+        if (!SubscriptionService.instance.canAccessReturns) {
+          UpgradePaywallSheet.show(
+            context,
+            featureName: 'Sales Return (Credit Note)',
+            description: 'Credit Notes are available on the Starter plan and above.',
+            requiredTier: SubscriptionTier.starter,
+            bulletPoints: const [
+              'Create Credit Notes & Sales Returns',
+              'Automatic inventory restocking & ledger adjustment',
+              'Estimates & Quotations',
+              'Unlimited Sales & Purchase Bills',
+            ],
+          );
+          return;
+        }
+        nav
+            .push(MaterialPageRoute(
+                builder: (_) => const NoteBuilderScreen(partyType: 'customer')))
+            .then((_) => onDone());
+      case 'Debit Note':
+        if (!SubscriptionService.instance.canAccessReturns) {
+          UpgradePaywallSheet.show(
+            context,
+            featureName: 'Purchase Return (Debit Note)',
+            description: 'Debit Notes are available on the Starter plan and above.',
+            requiredTier: SubscriptionTier.starter,
+            bulletPoints: const [
+              'Create Debit Notes & Purchase Returns',
+              'Automatic inventory restocking & ledger adjustment',
+              'Estimates & Quotations',
+              'Unlimited Sales & Purchase Bills',
+            ],
+          );
+          return;
+        }
+        nav
+            .push(MaterialPageRoute(
+                builder: (_) => const NoteBuilderScreen(partyType: 'supplier')))
             .then((_) => onDone());
       case 'Reports':
         nav.push(MaterialPageRoute(builder: (_) => const ReportsMenuScreen()));
       case 'GST Center':
         nav.push(MaterialPageRoute(builder: (_) => const GstCenterScreen()));
       case 'Cash & Bank':
+        if (!SubscriptionService.instance.canAccessBankManagement) {
+          UpgradePaywallSheet.show(
+            context,
+            featureName: 'Cash & Bank Management',
+            description: 'Bank account tracking, reconciliation, and cash accounts are available on Silver and higher plans.',
+            requiredTier: SubscriptionTier.silver,
+            bulletPoints: const [
+              'Multiple Bank Accounts & Cash Drawers',
+              'Bank-to-Bank and Cash Contra transfers',
+              'Cheque clearing & reconciliation',
+              'Cash Flow Statement & Daybook',
+            ],
+          );
+          return;
+        }
         nav.push(MaterialPageRoute(builder: (_) => const CashBankHubScreen())).then((_) => onDone());
+      case 'Expense':
+        showExpenseCategoryPicker(
+          context,
+          businessId: businessId,
+          onSaved: onDone,
+        );
       default:
         showModalBottomSheet<void>(
             context: context,
@@ -546,8 +1075,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       onSaved: onDone,
                       businessId: businessId,
                       onSavedProduct: (_) {}),
-                  'Expense' =>
-                    ExpenseFormSheet(onSaved: onDone, businessId: businessId),
                   _ => const SizedBox.shrink(),
                 });
     }
@@ -571,6 +1098,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
         receivables: receivables,
         payables: payables,
         snapshotTimeframe: snapshotTimeframe,
+        customDateRange: customDateRange,
         salesHistory: salesHistory,
         profitHistory: profitHistory,
         salesTrend: salesTrend,
@@ -580,7 +1108,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
         profitTrend: profitTrend,
         comparisonLabel: comparisonLabel,
         recent: recent,
-        onViewAllTransactions: () => widget.onSwitchTab?.call(1),
+        onViewAllTransactions: () {
+          Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => const TransactionListScreen(),
+            ),
+          ).then((_) => _load());
+        },
         onQuick: _quick,
         onRefresh: _load,
         onSelectTimeframe: _loadTotalsForTimeframe,
@@ -588,14 +1122,54 @@ class _DashboardScreenState extends State<DashboardScreen> {
         onShowLowStock: _showLowStockSheet,
         onShowOverdue: _showOverdueSheet,
         onShowOutOfStock: _showOutOfStockSheet,
+        nearExpiryCount: nearExpiryCount,
+        onShowNearExpiry: _showNearExpirySheet,
+        pendingRestockCount: pendingRestockCount,
+        onShowRestockReview: () async {
+          final session = context.read<Session>();
+          final bizId = session.businessId;
+          if (bizId != null) {
+            await RestockPriceUpdateSheet.showPending(context, businessId: bizId);
+            await _load();
+          }
+        },
         onSwitchBusiness: () => showBusinessSwitcher(context).then((changed) {
           if (changed == true) _load();
         }),
       ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: () => _showAddMenu(context),
-        backgroundColor: StitchColors.primary,
-        child: const Icon(Icons.add_rounded, color: Colors.white, size: 30),
+      floatingActionButton: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          FloatingActionButton.extended(
+            heroTag: 'fab_dashboard_one_click_sale',
+            onPressed: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const InvoiceBuilderScreen()),
+              ).then((_) => _load());
+            },
+            backgroundColor: const Color(0xFF10B981),
+            icon: const Icon(Icons.add_shopping_cart_rounded, color: Colors.white, size: 20),
+            label: Text(
+              context.l10n.text('sale'),
+              style: const TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.w800,
+                fontSize: 14,
+                letterSpacing: 0.3,
+              ),
+            ),
+            elevation: 4,
+          ),
+          const SizedBox(height: 12),
+          FloatingActionButton(
+            heroTag: 'fab_dashboard_quick_actions',
+            onPressed: () => _showAddMenu(context),
+            backgroundColor: StitchColors.primary,
+            child: const Icon(Icons.add_rounded, color: Colors.white, size: 30),
+          ),
+        ],
       ),
     );
   }
@@ -616,46 +1190,71 @@ class _DashboardScreenState extends State<DashboardScreen> {
           padding: EdgeInsets.fromLTRB(20, 12, 20, 24 + bottomInset),
           child: SafeArea(
             top: false,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Center(
-                    child: Container(
-                      width: 40,
-                      height: 4,
-                      margin: const EdgeInsets.only(bottom: 20),
-                      decoration: BoxDecoration(
-                        color: Colors.grey.shade300,
-                        borderRadius: BorderRadius.circular(2),
-                      ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Center(
+                  child: Container(
+                    width: 40,
+                    height: 4,
+                    margin: const EdgeInsets.only(bottom: 16),
+                    decoration: BoxDecoration(
+                      color: Colors.grey.shade300,
+                      borderRadius: BorderRadius.circular(2),
                     ),
                   ),
-                  Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
-                    _actionItem(ctx, Icons.shopping_cart_outlined, l10n.text('sale'), 'New Sale', const Color(0xFF3F51B5)),
-                    _actionItem(ctx, Icons.shopping_bag_outlined, l10n.text('purchase'), 'Purchase', const Color(0xFF2E7D32)),
-                    _actionItem(ctx, Icons.description_outlined, l10n.text('estimate'), 'Estimate', const Color(0xFF0288D1)),
-                  ]),
-                  const SizedBox(height: 20),
-                  Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
-                    _actionItem(ctx, Icons.assignment_outlined, l10n.text('order'), 'Sales Order', const Color(0xFFE65100)),
-                    _actionItem(ctx, Icons.local_shipping_outlined, l10n.text('challan'), 'Challan', const Color(0xFF5E35B1)),
-                    _actionItem(ctx, Icons.person_add_outlined, l10n.text('parties'), 'Party', const Color(0xFF00897B)),
-                  ]),
-                  const SizedBox(height: 20),
-                  Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
-                    _actionItem(ctx, Icons.inventory_2_outlined, l10n.text('item'), 'Product', const Color(0xFF7B1FA2)),
-                    _actionItem(ctx, Icons.payments_outlined, l10n.text('payment_in'), 'Payment In', const Color(0xFF00C853)),
-                    _actionItem(ctx, Icons.outbox_outlined, l10n.text('payment_out'), 'Payment Out', const Color(0xFFE53935)),
-                  ]),
-                  const SizedBox(height: 20),
-                  Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
-                    _actionItem(ctx, Icons.account_balance_outlined, l10n.text('gst'), 'GST Center', const Color(0xFF00838F)),
-                    _actionItem(ctx, Icons.account_balance_wallet_outlined, l10n.text('cash_bank'), 'Cash & Bank', const Color(0xFF1B5E20)),
-                    _actionItem(ctx, Icons.bar_chart_rounded, l10n.text('reports'), 'Reports', const Color(0xFF5C6BC0)),
-                  ]),
-                ],
-              ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(left: 4, bottom: 12),
+                  child: Text(
+                    l10n.text('quick_actions'),
+                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: StitchColors.textPrimary),
+                  ),
+                ),
+                Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
+                  _actionItem(ctx, Icons.shopping_bag_outlined, l10n.text('purchase'), 'Purchase', const Color(0xFF2E7D32)),
+                  _actionItem(ctx, Icons.description_outlined, l10n.text('estimate'), 'Estimate', const Color(0xFF0288D1)),
+                  _actionItem(ctx, Icons.call_received_rounded, l10n.text('payment_in'), 'Payment In', const Color(0xFF3F51B5)),
+                  _actionItem(ctx, Icons.call_made_rounded, l10n.text('payment_out'), 'Payment Out', const Color(0xFFE65100)),
+                ]),
+                const SizedBox(height: 14),
+                Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
+                  _actionItem(ctx, Icons.assignment_outlined, l10n.text('sell_order'), 'Sales Order', const Color(0xFF5E35B1)),
+                  _actionItem(ctx, Icons.inventory_2_outlined, l10n.text('purchase_order'), 'Purchase Order', const Color(0xFF00838F)),
+                  _actionItem(ctx, Icons.local_shipping_outlined, l10n.text('challan'), 'Challan', const Color(0xFF0284C7)),
+                  _actionItem(ctx, Icons.receipt_long_outlined, l10n.text('expense'), 'Expense', const Color(0xFFE53935)),
+                ]),
+                const SizedBox(height: 14),
+                Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
+                  _actionItem(ctx, Icons.assignment_return_outlined, 'Credit Note', 'Credit Note', const Color(0xFF00897B)),
+                  _actionItem(ctx, Icons.assignment_returned_outlined, 'Debit Note', 'Debit Note', const Color(0xFF5E35B1)),
+                  const SizedBox(width: 84),
+                  const SizedBox(width: 84),
+                ]),
+                const SizedBox(height: 18),
+                const Divider(height: 1),
+                const SizedBox(height: 14),
+                Padding(
+                  padding: const EdgeInsets.only(left: 4, bottom: 12),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.flash_on_rounded, size: 16, color: Color(0xFFE53935)),
+                      const SizedBox(width: 6),
+                      Text(
+                        l10n.text('quick_expenses'),
+                        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: StitchColors.textSecondary),
+                      ),
+                    ],
+                  ),
+                ),
+                Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
+                  _actionItem(ctx, Icons.apartment_rounded, l10n.text('rent'), 'Expense:Rent', const Color(0xFF3949AB)),
+                  _actionItem(ctx, Icons.badge_outlined, l10n.text('staff_salary'), 'Expense:Staff Salary', const Color(0xFF00897B)),
+                  _actionItem(ctx, Icons.build_outlined, l10n.text('maintenance'), 'Expense:Maintenance', const Color(0xFFE65100)),
+                  _actionItem(ctx, Icons.edit_note_rounded, l10n.text('custom'), 'Expense:Custom', const Color(0xFF8E24AA)),
+                ]),
+              ],
             ),
           ),
         );
@@ -710,6 +1309,7 @@ class _ReferenceDashboard extends StatelessWidget {
     this.receivables,
     this.payables,
     this.snapshotTimeframe = 'Today',
+    this.customDateRange,
     required this.salesHistory,
     required this.profitHistory,
     this.salesTrend = const TrendInfo(percent: 0, isNegative: false, formatted: '0.0%'),
@@ -727,6 +1327,10 @@ class _ReferenceDashboard extends StatelessWidget {
     this.onShowLowStock,
     this.onShowOverdue,
     this.onShowOutOfStock,
+    this.nearExpiryCount = 0,
+    this.onShowNearExpiry,
+    this.pendingRestockCount = 0,
+    this.onShowRestockReview,
     this.onSwitchBusiness,
   });
 
@@ -737,9 +1341,12 @@ class _ReferenceDashboard extends StatelessWidget {
   final int out;
   final int overdueCount;
   final int overdueAmount;
+  final int nearExpiryCount;
+  final int pendingRestockCount;
   final ReceivablesSummary? receivables;
   final PayablesSummary? payables;
   final String snapshotTimeframe;
+  final DateTimeRange? customDateRange;
   final List<double> salesHistory;
   final List<double> profitHistory;
   final TrendInfo salesTrend;
@@ -757,6 +1364,8 @@ class _ReferenceDashboard extends StatelessWidget {
   final VoidCallback? onShowLowStock;
   final VoidCallback? onShowOverdue;
   final VoidCallback? onShowOutOfStock;
+  final VoidCallback? onShowNearExpiry;
+  final VoidCallback? onShowRestockReview;
   final VoidCallback? onSwitchBusiness;
 
   String amount(int? value) => value == null ? '₹0' : formatPaise(value);
@@ -788,116 +1397,127 @@ class _ReferenceDashboard extends StatelessWidget {
     final l10n = context.l10n;
     final t = totals;
     final name = business?.ownerName?.split(' ').first ?? 'Rahul';
-    final alertCount = (low > 0 ? 1 : 0) + (out > 0 ? 1 : 0) + (overdueCount > 0 ? 1 : 0);
+    final alertCount = (low > 0 ? 1 : 0) +
+        (out > 0 ? 1 : 0) +
+        (overdueCount > 0 ? 1 : 0) +
+        (nearExpiryCount > 0 ? 1 : 0) +
+        (pendingRestockCount > 0 ? 1 : 0);
 
     return RefreshIndicator(
       onRefresh: onRefresh,
       child: ListView(
-        padding: const EdgeInsets.fromLTRB(24, 16, 24, 28),
+        padding: const EdgeInsets.fromLTRB(20, 14, 20, 28),
         children: [
-          Row(children: [
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    RichText(
-                      text: const TextSpan(
-                        style: TextStyle(
-                            fontSize: 26,
-                            fontWeight: FontWeight.w900,
-                            color: StitchColors.textPrimary),
-                        children: [
-                          TextSpan(text: 'Bill'),
-                          TextSpan(
-                              text: 'ket',
-                              style: TextStyle(color: StitchColors.primary))
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    InkWell(
-                      onTap: onSwitchBusiness,
-                      borderRadius: BorderRadius.circular(20),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                        decoration: BoxDecoration(
-                          color: StitchColors.primary.withValues(alpha: 0.08),
-                          borderRadius: BorderRadius.circular(20),
-                          border: Border.all(color: StitchColors.primary.withValues(alpha: 0.2)),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        RichText(
+                          text: const TextSpan(
+                            style: TextStyle(
+                                fontSize: 26,
+                                fontWeight: FontWeight.w900,
+                                color: StitchColors.textPrimary),
+                            children: [
+                              TextSpan(text: 'Bill'),
+                              TextSpan(
+                                  text: 'ket',
+                                  style: TextStyle(color: StitchColors.primary))
+                            ],
+                          ),
                         ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            ConstrainedBox(
-                              constraints: const BoxConstraints(maxWidth: 120),
-                              child: Text(
-                                business?.name ?? 'My Business',
-                                style: const TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w700,
-                                  color: StitchColors.primary,
-                                ),
-                                overflow: TextOverflow.ellipsis,
-                              ),
+                        if (context.watch<Session>().role != UserRole.owner) ...[
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFE2E8F0),
+                              borderRadius: BorderRadius.circular(10),
                             ),
-                            const SizedBox(width: 2),
-                            const Icon(Icons.keyboard_arrow_down_rounded, size: 15, color: StitchColors.primary),
-                          ],
-                        ),
-                      ),
+                            child: Text(
+                              context.watch<Session>().role.label,
+                              style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: Color(0xFF475569)),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 3),
+                    const Text('Smart Billing. Better Business.',
+                      style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: StitchColors.textSecondary),
                     ),
                   ],
                 ),
-                const Text('Smart Billing. Better Business.',
-                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: StitchColors.textSecondary)),
-              ],
-            ),
-            const Spacer(),
-            IconButton(
+              ),
+              const SizedBox(width: 8),
+              const SyncBadge(),
+              const SizedBox(width: 4),
+              IconButton(
                 onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const SearchScreen())),
                 tooltip: 'Search',
-                icon: const Icon(Icons.search_rounded, size: 26, color: StitchColors.textPrimary)),
-            Stack(children: [
-              IconButton(
-                  onPressed: onOpenNotifications,
-                  tooltip: 'Alerts & Notifications',
-                  icon: const Icon(Icons.notifications_none_rounded, size: 26, color: StitchColors.textPrimary)),
-              if (alertCount > 0)
-                Positioned(
-                    right: 8,
-                    top: 8,
-                    child: Container(
-                      width: 16,
-                      height: 16,
-                      alignment: Alignment.center,
-                      decoration: const BoxDecoration(
+                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                padding: const EdgeInsets.all(4),
+                icon: const Icon(Icons.search_rounded, size: 23, color: StitchColors.textPrimary),
+              ),
+              const SizedBox(width: 2),
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  IconButton(
+                    onPressed: onOpenNotifications,
+                    tooltip: 'Alerts & Notifications',
+                    constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                    padding: const EdgeInsets.all(4),
+                    icon: const Icon(Icons.notifications_none_rounded, size: 23, color: StitchColors.textPrimary),
+                  ),
+                  if (alertCount > 0)
+                    Positioned(
+                      right: 2,
+                      top: 2,
+                      child: Container(
+                        width: 15,
+                        height: 15,
+                        alignment: Alignment.center,
+                        decoration: const BoxDecoration(
                           color: StitchColors.error, shape: BoxShape.circle),
-                      child: Text('$alertCount',
+                        child: Text('$alertCount',
                           style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 9,
-                              fontWeight: FontWeight.w800)),
-                    )),
-            ]),
-            const SizedBox(width: 4),
-            InkWell(
-              onTap: onSwitchBusiness,
-              borderRadius: BorderRadius.circular(18),
-              child: CircleAvatar(
-                radius: 18,
-                backgroundColor: const Color(0xFF3F51B5),
-                child: Text(
-                  (business?.name.isNotEmpty == true ? business!.name[0] : 'R').toUpperCase(),
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.w700,
-                    fontSize: 14,
+                            color: Colors.white,
+                            fontSize: 8.5,
+                            fontWeight: FontWeight.w800)),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(width: 6),
+              Tooltip(
+                message: 'Switch business: ${business?.name ?? 'My Business'}',
+                child: InkWell(
+                  onTap: onSwitchBusiness,
+                  borderRadius: BorderRadius.circular(18),
+                  child: CircleAvatar(
+                    radius: 17,
+                    backgroundColor: const Color(0xFF3F51B5),
+                    child: Text(
+                      (business?.name.isNotEmpty == true ? business!.name[0] : 'R').toUpperCase(),
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w700,
+                        fontSize: 13.5,
+                      ),
+                    ),
                   ),
                 ),
               ),
-            ),
-          ]),
+            ],
+          ),
           const SizedBox(height: 32),
 
           Row(
@@ -940,6 +1560,7 @@ class _ReferenceDashboard extends StatelessWidget {
             totals: t,
             amount: amount,
             timeframe: snapshotTimeframe,
+            customDateRange: customDateRange,
             onSelectTimeframe: onSelectTimeframe,
             salesTrend: salesTrend,
             purchasesTrend: purchasesTrend,
@@ -969,7 +1590,12 @@ class _ReferenceDashboard extends StatelessWidget {
               Text(l10n.text('business_overview'),
                   style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
               PopupMenuButton<String>(
-                initialValue: snapshotTimeframe,
+                initialValue: (snapshotTimeframe == 'Today' ||
+                        snapshotTimeframe == 'This Week' ||
+                        snapshotTimeframe == 'This Month' ||
+                        snapshotTimeframe == 'This Year')
+                    ? snapshotTimeframe
+                    : 'Custom Range',
                 tooltip: 'Select timeframe',
                 onSelected: (val) => onSelectTimeframe?.call(val),
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
@@ -979,6 +1605,16 @@ class _ReferenceDashboard extends StatelessWidget {
                   PopupMenuItem(value: 'This Week', child: Text(l10n.text('this_week'))),
                   PopupMenuItem(value: 'This Month', child: Text(l10n.text('this_month'))),
                   PopupMenuItem(value: 'This Year', child: Text(l10n.text('this_year'))),
+                  PopupMenuItem(
+                    value: 'Custom Range',
+                    child: Row(
+                      children: [
+                        const Icon(Icons.date_range_rounded, size: 16, color: StitchColors.primary),
+                        const SizedBox(width: 8),
+                        Text(l10n.text('custom_range')),
+                      ],
+                    ),
+                  ),
                 ],
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
@@ -997,7 +1633,11 @@ class _ReferenceDashboard extends StatelessWidget {
                                 ? l10n.text('this_week')
                                 : (snapshotTimeframe == 'This Month'
                                     ? l10n.text('this_month')
-                                    : l10n.text('this_year'))),
+                                    : (snapshotTimeframe == 'This Year'
+                                        ? l10n.text('this_year')
+                                        : (customDateRange != null
+                                            ? _formatDateRange(customDateRange!)
+                                            : l10n.text('custom_range'))))),
                         style: const TextStyle(color: StitchColors.primary, fontSize: 12, fontWeight: FontWeight.w700),
                       ),
                       const SizedBox(width: 4),
@@ -1022,11 +1662,11 @@ class _ReferenceDashboard extends StatelessWidget {
             Expanded(
                 child: _OverviewCard(
                     label: l10n.text('net_profit'),
-                    value: formatPaise(profitToday),
-                    change: '${profitTrend.formatted} $comparisonLabel',
-                    data: profitHistory,
-                    isNegative: profitTrend.isNegative || profitToday < 0,
-                    color: profitToday < 0 || profitTrend.isNegative ? const Color(0xFFE53935) : const Color(0xFF00C853))),
+                    value: context.watch<Session>().canViewPL ? formatPaise(profitToday) : '••••',
+                    change: context.watch<Session>().canViewPL ? '${profitTrend.formatted} $comparisonLabel' : 'Restricted',
+                    data: context.watch<Session>().canViewPL ? profitHistory : const [],
+                    isNegative: profitToday < 0,
+                    color: profitToday < 0 ? const Color(0xFFE53935) : const Color(0xFF00C853))),
           ]),
           const SizedBox(height: 32),
 
@@ -1043,13 +1683,83 @@ class _ReferenceDashboard extends StatelessWidget {
             children: [
               _ReferenceAction(Icons.shopping_cart_outlined, l10n.text('sale'), 'New Sale', onQuick, color: const Color(0xFF3F51B5)),
               _ReferenceAction(Icons.shopping_bag_outlined, l10n.text('purchase'), 'Purchase', onQuick, color: const Color(0xFF2E7D32)),
+              _ReferenceAction(Icons.receipt_long_outlined, l10n.text('expense'), 'Expense', onQuick, color: const Color(0xFFE53935)),
               _ReferenceAction(Icons.account_balance_outlined, l10n.text('gst'), 'GST Center', onQuick, color: const Color(0xFF00897B)),
               _ReferenceAction(Icons.account_balance_wallet_outlined, l10n.text('cash_bank'), 'Cash & Bank', onQuick, color: const Color(0xFF1B5E20)),
               _ReferenceAction(Icons.inventory_2_outlined, l10n.text('item'), 'Product', onQuick, color: const Color(0xFF7B1FA2)),
               _ReferenceAction(Icons.description_outlined, l10n.text('estimate'), 'Estimate', onQuick, color: const Color(0xFF0288D1)),
-              _ReferenceAction(Icons.assignment_outlined, l10n.text('order'), 'Sales Order', onQuick, color: const Color(0xFFE65100)),
+              _ReferenceAction(Icons.assignment_outlined, l10n.text('order'), 'Orders', onQuick, color: const Color(0xFFE65100)),
               _ReferenceAction(Icons.bar_chart_rounded, l10n.text('reports'), 'Reports', onQuick, color: const Color(0xFF5C6BC0)),
             ],
+          ),
+          const SizedBox(height: 14),
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: StitchColors.outline.withValues(alpha: 0.7)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Icon(Icons.flash_on_rounded, size: 16, color: Color(0xFFE53935)),
+                    const SizedBox(width: 6),
+                    Text(
+                      l10n.text('quick_expenses'),
+                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: StitchColors.textPrimary),
+                    ),
+                    const Spacer(),
+                    TextButton(
+                      style: TextButton.styleFrom(
+                        padding: EdgeInsets.zero,
+                        minimumSize: const Size(0, 0),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onPressed: () => onQuick('Expense'),
+                      child: Text(
+                        l10n.text('view_all'),
+                        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Color(0xFFE53935)),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    _QuickExpenseDashboardChip(
+                      label: l10n.text('rent'),
+                      icon: Icons.apartment_rounded,
+                      color: const Color(0xFF3949AB),
+                      onTap: () => onQuick('Expense:Rent'),
+                    ),
+                    const SizedBox(width: 8),
+                    _QuickExpenseDashboardChip(
+                      label: l10n.text('staff_salary'),
+                      icon: Icons.badge_outlined,
+                      color: const Color(0xFF00897B),
+                      onTap: () => onQuick('Expense:Staff Salary'),
+                    ),
+                    const SizedBox(width: 8),
+                    _QuickExpenseDashboardChip(
+                      label: l10n.text('maintenance'),
+                      icon: Icons.build_outlined,
+                      color: const Color(0xFFE65100),
+                      onTap: () => onQuick('Expense:Maintenance'),
+                    ),
+                    const SizedBox(width: 8),
+                    _QuickExpenseDashboardChip(
+                      label: l10n.text('custom'),
+                      icon: Icons.edit_note_rounded,
+                      color: const Color(0xFF8E24AA),
+                      onTap: () => onQuick('Expense:Custom'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
           const SizedBox(height: 32),
 
@@ -1069,17 +1779,23 @@ class _ReferenceDashboard extends StatelessWidget {
           _AlertRow(
               icon: Icons.warning_amber_rounded,
               color: const Color(0xFFF44336),
-              title: l10n.isHindi ? 'कम स्टॉक: $low सामान' : 'Low Stock: $low products',
+              title: l10n.isBengali
+                  ? 'কম স্টক: $low পণ্য'
+                  : (l10n.isHindi ? 'कम स्टॉक: $low सामान' : 'Low Stock: $low products'),
               onTap: onShowLowStock),
           const SizedBox(height: 12),
           _AlertRow(
               icon: Icons.access_time_rounded,
               color: const Color(0xFFFFA000),
               title: overdueCount > 0
-                  ? (l10n.isHindi
-                      ? 'बकाया: ₹${formatPaise(overdueAmount)} ($overdueCount बिल)'
-                      : 'Overdue: ₹${formatPaise(overdueAmount)} from $overdueCount invoices')
-                  : (l10n.isHindi ? 'बकाया: कोई बकाया नहीं' : 'Overdue: No overdue invoices'),
+                  ? (l10n.isBengali
+                      ? 'বকেয়া: ₹${formatPaise(overdueAmount)} ($overdueCount বিল)'
+                      : (l10n.isHindi
+                          ? 'बकाया: ₹${formatPaise(overdueAmount)} ($overdueCount बिल)'
+                          : 'Overdue: ₹${formatPaise(overdueAmount)} from $overdueCount invoices'))
+                  : (l10n.isBengali
+                      ? 'বকেয়া: কোনো বকেয়া নেই'
+                      : (l10n.isHindi ? 'बकाया: कोई बकाया नहीं' : 'Overdue: No overdue invoices')),
               onTap: onShowOverdue),
           if (out > 0)
             Padding(
@@ -1087,8 +1803,32 @@ class _ReferenceDashboard extends StatelessWidget {
                 child: _AlertRow(
                     icon: Icons.error_outline_rounded,
                     color: const Color(0xFFF44336),
-                    title: l10n.isHindi ? 'स्टॉक खत्म: $out सामान' : 'Out of stock: $out products',
+                    title: l10n.isBengali
+                        ? 'স্টক শেষ: $out পণ্য'
+                        : (l10n.isHindi ? 'स्टॉक खत्म: $out सामान' : 'Out of stock: $out products'),
                     onTap: onShowOutOfStock)),
+          if (nearExpiryCount > 0)
+            Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: _AlertRow(
+                    icon: Icons.event_busy_rounded,
+                    color: const Color(0xFFD97706),
+                    title: l10n.isBengali
+                        ? 'মেয়াদোত্তীর্ণের কাছাকাছি: $nearExpiryCount পণ্য'
+                        : (l10n.isHindi ? 'एक्सपायरी के करीब: $nearExpiryCount सामान' : 'Near Expiry: $nearExpiryCount products expiring soon'),
+                    onTap: onShowNearExpiry)),
+          if (pendingRestockCount > 0)
+            Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: _AlertRow(
+                    icon: Icons.price_change_outlined,
+                    color: const Color(0xFF0D9488),
+                    title: l10n.isBengali
+                        ? 'নতুন স্টকের মূল্য নির্ধারণ: $pendingRestockCount পণ্য'
+                        : (l10n.isHindi
+                            ? 'नए स्टॉक की कीमत तय करें: $pendingRestockCount सामान'
+                            : 'Set New Stock Price & Expiry: $pendingRestockCount items'),
+                    onTap: onShowRestockReview)),
 
           const SizedBox(height: 32),
           Row(children: [
@@ -1148,6 +1888,21 @@ class _ReferenceDashboard extends StatelessWidget {
                         Navigator.push(
                           context,
                           MaterialPageRoute(builder: (_) => InvoiceDetailScreen(invoiceId: tx.refId!)),
+                        ).then((_) => onRefresh());
+                      } else if (tx.type == TransactionType.purchase && tx.refId != null) {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(builder: (_) => PurchaseDetailScreen(purchaseId: tx.refId!)),
+                        ).then((_) => onRefresh());
+                      } else if (tx.type == TransactionType.deliveryChallan && tx.refId != null) {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(builder: (_) => DeliveryChallanDetailScreen(challanId: tx.refId!)),
+                        ).then((_) => onRefresh());
+                      } else if (tx.type == TransactionType.quotation && tx.refId != null) {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(builder: (_) => QuotationDetailScreen(quotationId: tx.refId!)),
                         ).then((_) => onRefresh());
                       } else {
                         onViewAllTransactions?.call();
@@ -1229,16 +1984,58 @@ class _DashboardTransactionRow extends StatelessWidget {
                   '$prefix${formatPaise(transaction.amount)}',
                   style: TextStyle(fontWeight: FontWeight.w800, fontSize: 14, color: amountColor),
                 ),
+                if (transaction.type == TransactionType.sale &&
+                    transaction.paidAmount != null &&
+                    transaction.paidAmount! > 0 &&
+                    transaction.paidAmount! < transaction.amount) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    'Recv: ${formatPaise(transaction.paidAmount!)}',
+                    style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 10.5, color: StitchColors.success),
+                  ),
+                  Text(
+                    'Due: ${formatPaise(transaction.outstandingAmount ?? (transaction.amount - transaction.paidAmount!))}',
+                    style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 10.5, color: Color(0xFFD97706)),
+                  ),
+                ] else if (transaction.type == TransactionType.sale &&
+                    (transaction.status == 'Unpaid' || (transaction.paidAmount != null && transaction.paidAmount == 0))) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    'Due: ${formatPaise(transaction.amount)}',
+                    style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 10.5, color: StitchColors.error),
+                  ),
+                ],
                 const SizedBox(height: 2),
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                   decoration: BoxDecoration(
-                    color: Colors.grey.shade100,
+                    color: transaction.status == 'Partially paid'
+                        ? const Color(0xFFFEF3C7)
+                        : (transaction.status == 'Paid' || transaction.status == 'Completed')
+                            ? const Color(0xFFE8F5E9)
+                            : transaction.status == 'Unpaid'
+                                ? const Color(0xFFFEE2E2)
+                                : Colors.grey.shade100,
                     borderRadius: BorderRadius.circular(4),
+                    border: transaction.status == 'Partially paid'
+                        ? Border.all(color: const Color(0xFFF59E0B).withValues(alpha: 0.3))
+                        : transaction.status == 'Unpaid'
+                            ? Border.all(color: const Color(0xFFEF4444).withValues(alpha: 0.2))
+                            : null,
                   ),
                   child: Text(
                     transaction.status,
-                    style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: Colors.grey.shade700),
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      color: transaction.status == 'Partially paid'
+                          ? const Color(0xFFB45309)
+                          : (transaction.status == 'Paid' || transaction.status == 'Completed')
+                              ? const Color(0xFF2E7D32)
+                              : transaction.status == 'Unpaid'
+                                  ? const Color(0xFFDC2626)
+                                  : Colors.grey.shade700,
+                    ),
                   ),
                 ),
               ],
@@ -1250,11 +2047,19 @@ class _DashboardTransactionRow extends StatelessWidget {
   }
 }
 
+String _formatDateRange(DateTimeRange range) {
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  final s = range.start;
+  final e = range.end;
+  return '${s.day} ${months[s.month - 1]} - ${e.day} ${months[e.month - 1]}';
+}
+
 class _Snapshot extends StatelessWidget {
   const _Snapshot({
     required this.totals,
     required this.amount,
     required this.timeframe,
+    this.customDateRange,
     required this.onSelectTimeframe,
     this.salesTrend = const TrendInfo(percent: 0, isNegative: false, formatted: '0.0%'),
     this.purchasesTrend = const TrendInfo(percent: 0, isNegative: false, formatted: '0.0%'),
@@ -1263,6 +2068,7 @@ class _Snapshot extends StatelessWidget {
   final Map<String, int>? totals;
   final String Function(int?) amount;
   final String timeframe;
+  final DateTimeRange? customDateRange;
   final ValueChanged<String>? onSelectTimeframe;
   final TrendInfo salesTrend;
   final TrendInfo purchasesTrend;
@@ -1276,13 +2082,20 @@ class _Snapshot extends StatelessWidget {
       'This Week' => l10n.text('this_week'),
       'This Month' => l10n.text('this_month'),
       'This Year' => l10n.text('this_year'),
+      'Custom Range' => customDateRange != null
+          ? _formatDateRange(customDateRange!)
+          : l10n.text('custom_range'),
       _ => timeframe,
     };
     final snapshotTitle = timeframe == 'Today'
         ? l10n.text('todays_snapshot')
-        : (l10n.isHindi
-            ? '$timeframeLabel ${l10n.text('snapshot')}'
-            : "$timeframe's ${l10n.text('snapshot')}");
+        : (timeframe == 'Custom Range'
+            ? (customDateRange != null
+                ? 'Snapshot (${_formatDateRange(customDateRange!)})'
+                : l10n.text('custom_range'))
+            : (l10n.isHindi || l10n.isBengali
+                ? '$timeframeLabel ${l10n.text('snapshot')}'
+                : "$timeframe's ${l10n.text('snapshot')}"));
 
     return Container(
         padding: const EdgeInsets.fromLTRB(20, 20, 20, 24),
@@ -1308,7 +2121,12 @@ class _Snapshot extends StatelessWidget {
                 Text(snapshotTitle,
                   style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w700)),
                 PopupMenuButton<String>(
-                  initialValue: timeframe,
+                  initialValue: (timeframe == 'Today' ||
+                          timeframe == 'This Week' ||
+                          timeframe == 'This Month' ||
+                          timeframe == 'This Year')
+                      ? timeframe
+                      : 'Custom Range',
                   tooltip: 'Select timeframe',
                   onSelected: (val) => onSelectTimeframe?.call(val),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
@@ -1318,6 +2136,16 @@ class _Snapshot extends StatelessWidget {
                     PopupMenuItem(value: 'This Week', child: Text(l10n.text('this_week'))),
                     PopupMenuItem(value: 'This Month', child: Text(l10n.text('this_month'))),
                     PopupMenuItem(value: 'This Year', child: Text(l10n.text('this_year'))),
+                    PopupMenuItem(
+                      value: 'Custom Range',
+                      child: Row(
+                        children: [
+                          const Icon(Icons.date_range_rounded, size: 16, color: StitchColors.primary),
+                          const SizedBox(width: 8),
+                          Text(l10n.text('custom_range')),
+                        ],
+                      ),
+                    ),
                   ],
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
@@ -1339,8 +2167,8 @@ class _Snapshot extends StatelessWidget {
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 _SnapshotValue(l10n.text('sales'), amount(totals?['salesToday']), salesTrend.formatted, isNegative: salesTrend.isNegative),
-                _SnapshotValue(l10n.text('purchases'), amount(totals?['purchasesToday']), purchasesTrend.formatted, isNegative: purchasesTrend.isNegative),
-                _SnapshotValue(l10n.text('expenses'), amount(totals?['expensesToday']), expensesTrend.formatted, isNegative: expensesTrend.isNegative),
+                _SnapshotValue(l10n.text('purchases'), context.watch<Session>().canViewCosts ? amount(totals?['purchasesToday']) : '••••', context.watch<Session>().canViewCosts ? purchasesTrend.formatted : '—', isNegative: purchasesTrend.isNegative),
+                _SnapshotValue(l10n.text('expenses'), context.watch<Session>().canViewCosts ? amount(totals?['expensesToday']) : '••••', context.watch<Session>().canViewCosts ? expensesTrend.formatted : '—', isNegative: expensesTrend.isNegative),
               ],
             ),
           ],
@@ -1447,6 +2275,7 @@ class _CashFlowSummaryRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
+    final canViewCosts = context.watch<Session>().canViewCosts;
     return Row(
       children: [
         Expanded(
@@ -1454,8 +2283,8 @@ class _CashFlowSummaryRow extends StatelessWidget {
             title: l10n.text('to_collect'),
             amount: formatPaise(receivables?.totalReceivable ?? 0),
             subtitle: (receivables?.partyCount ?? 0) > 0
-                ? '${receivables!.partyCount} ${l10n.isHindi ? 'पार्टियां' : 'parties'}'
-                : (l10n.isHindi ? 'कोई बकाया नहीं' : 'All clear'),
+                ? '${receivables!.partyCount} ${l10n.isBengali ? 'পার্টি' : (l10n.isHindi ? 'पार्टियां' : 'parties')}'
+                : (l10n.isBengali ? 'কোনো বকেয়া নেই' : (l10n.isHindi ? 'कोई बकाया नहीं' : 'All clear')),
             badgeText: (receivables?.overdueCount ?? 0) > 0
                 ? '${receivables!.overdueCount} ${l10n.text('overdue').toLowerCase()}'
                 : null,
@@ -1466,21 +2295,23 @@ class _CashFlowSummaryRow extends StatelessWidget {
             onTap: onTapReceivables,
           ),
         ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: _CashFlowCard(
-            title: l10n.text('to_pay'),
-            amount: formatPaise(payables?.totalPayable ?? 0),
-            subtitle: (payables?.partyCount ?? 0) > 0
-                ? '${payables!.partyCount} ${l10n.isHindi ? 'सप्लायर' : 'suppliers'}'
-                : (l10n.isHindi ? 'कोई देनदारी नहीं' : 'All clear'),
-            icon: Icons.call_made_rounded,
-            primaryColor: const Color(0xFFC62828),
-            bgColor: const Color(0xFFFDF4F4),
-            borderColor: const Color(0xFFFFCDD2),
-            onTap: onTapPayables,
+        if (canViewCosts) ...[
+          const SizedBox(width: 12),
+          Expanded(
+            child: _CashFlowCard(
+              title: l10n.text('to_pay'),
+              amount: formatPaise(payables?.totalPayable ?? 0),
+              subtitle: (payables?.partyCount ?? 0) > 0
+                  ? '${payables!.partyCount} ${l10n.isBengali ? 'সাপ্লায়ার' : (l10n.isHindi ? 'सप्लायर' : 'suppliers')}'
+                  : (l10n.isBengali ? 'কোনো দেনা নেই' : (l10n.isHindi ? 'कोई देनदारी नहीं' : 'All clear')),
+              icon: Icons.call_made_rounded,
+              primaryColor: const Color(0xFFC62828),
+              bgColor: const Color(0xFFFDF4F4),
+              borderColor: const Color(0xFFFFCDD2),
+              onTap: onTapPayables,
+            ),
           ),
-        ),
+        ],
       ],
     );
   }
@@ -1827,6 +2658,56 @@ class _ReferenceActionState extends State<_ReferenceAction> {
                 ),
               ],
             ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _QuickExpenseDashboardChip extends StatelessWidget {
+  const _QuickExpenseDashboardChip({
+    required this.label,
+    required this.icon,
+    required this.color,
+    required this.onTap,
+  });
+
+  final String label;
+  final IconData icon;
+  final Color color;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Expanded(
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(12),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+          decoration: BoxDecoration(
+            color: color.withValues(alpha: 0.08),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: color.withValues(alpha: 0.25)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 18, color: color),
+              const SizedBox(height: 4),
+              Text(
+                label,
+                textAlign: TextAlign.center,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: color,
+                ),
+              ),
+            ],
           ),
         ),
       ),

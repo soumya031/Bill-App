@@ -156,6 +156,8 @@ void main() {
   });
 
   test('stock cannot go negative unless the business allows it', () async {
+    await db.update('businesses', {'allow_negative_stock': 0},
+        where: 'id = ?', whereArgs: [businessId]);
     final productId = await addProduct(stock: 1);
     final customerId = await repo.upsertCustomer(Customer(name: 'Acme'),
         businessIdOverride: businessId);
@@ -163,6 +165,38 @@ void main() {
       sell(productId: productId, customerId: customerId, qty: 5),
       throwsA(isA<StateError>()),
     );
+  });
+
+  test('selling product with 0 stock generates invoice and decrements stock to negative', () async {
+    await db.update('businesses', {'allow_negative_stock': 1},
+        where: 'id = ?', whereArgs: [businessId]);
+    final productId = await addProduct(stock: 0, salePrice: 15000);
+    final customerId = await repo.upsertCustomer(Customer(name: 'Acme'),
+        businessIdOverride: businessId);
+    final invoiceId = await sell(productId: productId, customerId: customerId, qty: 6);
+    expect(invoiceId, isPositive);
+    final product = (await repo.products(businessId)).firstWhere((p) => p.id == productId);
+    expect(product.stock, -6);
+    final moves = await repo.stockMoves(businessId, productId);
+    expect(moves.any((m) => m.changeQty == -6.0 && m.qtyAfter == -6.0), isTrue);
+  });
+
+  test('adjustStock updates buying price, selling price, and expiry date', () async {
+    final productId = await addProduct(stock: 10, purchasePrice: 5000, salePrice: 10000);
+    final prod = (await repo.products(businessId)).firstWhere((p) => p.id == productId);
+    await repo.adjustStock(
+      prod,
+      20,
+      'adjustment_in',
+      newPurchasePrice: 6000,
+      newSalePrice: 12000,
+      newExpiryDate: '2027-12-31',
+    );
+    final updated = (await repo.products(businessId)).firstWhere((p) => p.id == productId);
+    expect(updated.stock, 30);
+    expect(updated.purchasePrice, 6000);
+    expect(updated.salePrice, 12000);
+    expect(updated.expiryDate, '2027-12-31');
   });
 
   test('createPurchase records the expense, stock and payables', () async {
@@ -384,6 +418,32 @@ void main() {
     // Verify latest transaction is first (Electricity Bill on 2026-09-05)
     expect(txs.first.type, TransactionType.expense);
     expect(txs.first.amount, 1500);
+
+    // 5. Test date filtering: Sep 4 to Sep 5 only
+    final filteredTxs = await repo.recentTransactions(
+      businessId,
+      fromDate: '2026-09-04',
+      toDate: '2026-09-05',
+    );
+    expect(filteredTxs.length, 2);
+    expect(filteredTxs.map((t) => t.date), everyElement(anyOf('2026-09-04', '2026-09-05')));
+
+    // Test single day filtering: Sep 5 only
+    final singleDayTxs = await repo.recentTransactions(
+      businessId,
+      fromDate: '2026-09-05',
+      toDate: '2026-09-05',
+    );
+    expect(singleDayTxs.length, 1);
+    expect(singleDayTxs.first.type, TransactionType.expense);
+
+    // Test empty date window: August 2026
+    final augustTxs = await repo.recentTransactions(
+      businessId,
+      fromDate: '2026-08-01',
+      toDate: '2026-08-31',
+    );
+    expect(augustTxs.isEmpty, isTrue);
   });
 
   test('lowStockProducts and outOfStockProducts return filtered inventory correctly', () async {
@@ -447,7 +507,7 @@ void main() {
       qty: 1,
       amountPaid: 0,
       date: '2026-09-10',
-      dueDate: '2026-10-15',
+      dueDate: '2099-12-31',
     );
 
     final (count, amount) = await repo.overdueInvoicesSummary(businessId);
@@ -509,5 +569,111 @@ void main() {
     expect(perfYear.salesHistory.length, 12);
     expect(perfYear.profitHistory.length, 12);
   });
+
+  test('nearExpiryProducts and nearExpiryProductsCount detect near-expiry and expired products correctly', () async {
+    final now = DateTime.now();
+
+    // 1. Expiring in 10 days (should be caught by 30-day threshold)
+    final pExpiringSoon = Product(
+      name: 'Organic Milk',
+      sku: 'MILK-10',
+      salePrice: 6000,
+      stock: 25,
+      expiryDate: isoDate(now.add(const Duration(days: 10))),
+    );
+    await repo.upsertProduct(pExpiringSoon, businessIdOverride: businessId);
+
+    // 2. Already expired 3 days ago (should be caught by alert as urgent)
+    final pExpired = Product(
+      name: 'Greek Yogurt',
+      sku: 'YOG-03',
+      salePrice: 8000,
+      stock: 12,
+      expiryDate: isoDate(now.subtract(const Duration(days: 3))),
+    );
+    await repo.upsertProduct(pExpired, businessIdOverride: businessId);
+
+    // 3. Expiring in 90 days (should NOT be caught by 30-day threshold)
+    final pFarExpiry = Product(
+      name: 'Canned Beans',
+      sku: 'BEAN-90',
+      salePrice: 15000,
+      stock: 50,
+      expiryDate: isoDate(now.add(const Duration(days: 90))),
+    );
+    await repo.upsertProduct(pFarExpiry, businessIdOverride: businessId);
+
+    // 4. No expiry date (should NOT be caught)
+    final pNoExpiry = Product(
+      name: 'Steel Utensil',
+      sku: 'STEEL-01',
+      salePrice: 25000,
+      stock: 10,
+    );
+    await repo.upsertProduct(pNoExpiry, businessIdOverride: businessId);
+
+    // 5. Inactive product expiring tomorrow (should NOT be caught)
+    final pInactive = Product(
+      name: 'Old Soda',
+      sku: 'SODA-01',
+      salePrice: 4000,
+      stock: 5,
+      expiryDate: isoDate(now.add(const Duration(days: 1))),
+      inactive: true,
+    );
+    await repo.upsertProduct(pInactive, businessIdOverride: businessId);
+
+    final count = await repo.nearExpiryProductsCount(businessId, daysThreshold: 30);
+    expect(count, equals(2));
+
+    final items = await repo.nearExpiryProducts(businessId, daysThreshold: 30);
+    expect(items.length, equals(2));
+    // Should be sorted by expiry_date ASC (expired first, then near-expiry)
+    expect(items[0].name, equals('Greek Yogurt'));
+    expect(items[1].name, equals('Organic Milk'));
+  });
+
+  test('business address and PIN code persist, update, and format for invoices', () async {
+    final biz = Business(
+      name: 'Super Electronics',
+      ownerName: 'Rajesh Sharma',
+      gstin: '29AAAAA0000A1Z5',
+      address: '104, MG Road, Brigade Junction',
+      city: 'Bengaluru',
+      pinCode: '560001',
+      state: 'Karnataka',
+    );
+
+    expect(
+      biz.formattedAddress,
+      equals('104, MG Road, Brigade Junction, Bengaluru, Karnataka, PIN: 560001'),
+    );
+
+    final id = await repo.createBusiness(biz);
+    expect(id, greaterThan(0));
+
+    final fetched = await repo.getBusiness(id);
+    expect(fetched, isNotNull);
+    expect(fetched!.address, equals('104, MG Road, Brigade Junction'));
+    expect(fetched.city, equals('Bengaluru'));
+    expect(fetched.pinCode, equals('560001'));
+    expect(fetched.state, equals('Karnataka'));
+    expect(fetched.formattedAddress, equals('104, MG Road, Brigade Junction, Bengaluru, Karnataka, PIN: 560001'));
+
+    // Test updating address manually via copyWith
+    final updated = fetched.copyWith(
+      address: 'Shop 4B, Commercial Plaza',
+      city: 'Mysuru',
+      pinCode: '570001',
+    );
+    await repo.updateBusiness(updated, businessIdOverride: id);
+
+    final reFetched = await repo.getBusiness(id);
+    expect(reFetched!.address, equals('Shop 4B, Commercial Plaza'));
+    expect(reFetched.city, equals('Mysuru'));
+    expect(reFetched.pinCode, equals('570001'));
+    expect(reFetched.formattedAddress, equals('Shop 4B, Commercial Plaza, Mysuru, Karnataka, PIN: 570001'));
+  });
 }
+
 
