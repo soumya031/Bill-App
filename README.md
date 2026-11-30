@@ -90,6 +90,8 @@ npm run build
 npm start
 ```
 
+In production the server refuses to start unless `JWT_SECRET` is at least 32 characters. Platform admin access is granted per user with `npm run admin:promote -- <registered-user-email>`.
+
 ---
 
 ## Testing

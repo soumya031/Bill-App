@@ -279,7 +279,7 @@ const chequeSchema = z.object({
     status: z.string().default('Pending'),
     notes: z.string().optional(),
 });
-app.get('/health', async () => ({ ok: true, service: 'pricepilot-bill-backend' }));
+app.get('/health', async () => ({ ok: true, service: 'billket-backend' }));
 app.post('/api/v1/auth/register', async (request, reply) => {
     const parsed = authRegisterSchema.safeParse(request.body);
     if (!parsed.success) {
@@ -1713,10 +1713,19 @@ app.delete('/api/v1/backup/:id', async (request, reply) => {
 // ==========================================
 // Phase 6: Web Admin Panel REST API Suite
 // ==========================================
-function requireAdminRole(request, reply) {
+// Checks the role in the database, not the JWT, so a demoted user loses access immediately.
+async function requirePlatformAdmin(request, reply) {
     const user = request.user;
-    if (!user || (user.role !== 'admin' && user.role !== 'superadmin')) {
-        reply.code(403).send({ error: 'Access denied: Requires administrator privileges' });
+    if (typeof user?.sub !== 'string') {
+        reply.code(403).send({ error: 'Requires platform administrator role' });
+        return false;
+    }
+    const dbUser = await prisma.user.findUnique({
+        where: { id: user.sub },
+        select: { role: true },
+    });
+    if (dbUser?.role !== 'admin' && dbUser?.role !== 'superadmin') {
+        reply.code(403).send({ error: 'Requires platform administrator role' });
         return false;
     }
     return true;
@@ -1763,7 +1772,7 @@ const changePasswordSchema = z.object({
     newPassword: z.string().min(8, 'New password must be at least 8 characters long'),
 });
 app.post('/api/v1/admin/change-password', async (request, reply) => {
-    if (!requireAdminRole(request, reply))
+    if (!(await requirePlatformAdmin(request, reply)))
         return;
     const user = request.user;
     const parsed = changePasswordSchema.safeParse(request.body);
@@ -1796,7 +1805,7 @@ app.post('/api/v1/admin/change-password', async (request, reply) => {
 });
 // Admin Self Profile
 app.get('/api/v1/admin/me', async (request, reply) => {
-    if (!requireAdminRole(request, reply))
+    if (!(await requirePlatformAdmin(request, reply)))
         return;
     const user = request.user;
     const dbUser = await prisma.user.findUnique({
@@ -1807,21 +1816,21 @@ app.get('/api/v1/admin/me', async (request, reply) => {
 });
 // Admin Overview Metrics
 app.get('/api/v1/admin/overview', async (request, reply) => {
-    if (!requireAdminRole(request, reply))
+    if (!(await requirePlatformAdmin(request, reply)))
         return;
     const overview = await getAdminOverview();
     return reply.send(overview);
 });
 // Businesses Oversight
 app.get('/api/v1/admin/businesses', async (request, reply) => {
-    if (!requireAdminRole(request, reply))
+    if (!(await requirePlatformAdmin(request, reply)))
         return;
     const search = request.query?.search;
     const list = await listAdminBusinesses(search);
     return reply.send(list);
 });
 app.get('/api/v1/admin/businesses/:id', async (request, reply) => {
-    if (!requireAdminRole(request, reply))
+    if (!(await requirePlatformAdmin(request, reply)))
         return;
     const { id } = request.params;
     const detail = await getAdminBusinessDetail(id);
@@ -1832,7 +1841,7 @@ app.get('/api/v1/admin/businesses/:id', async (request, reply) => {
 });
 // Subscription & License Gate
 app.patch('/api/v1/admin/businesses/:id/subscription', async (request, reply) => {
-    if (!requireAdminRole(request, reply))
+    if (!(await requirePlatformAdmin(request, reply)))
         return;
     const user = request.user;
     const { id } = request.params;
@@ -1856,13 +1865,13 @@ app.patch('/api/v1/admin/businesses/:id/subscription', async (request, reply) =>
 });
 // Users Management
 app.get('/api/v1/admin/users', async (request, reply) => {
-    if (!requireAdminRole(request, reply))
+    if (!(await requirePlatformAdmin(request, reply)))
         return;
     const users = await listAdminUsers();
     return reply.send(users);
 });
 app.patch('/api/v1/admin/users/:id/role', async (request, reply) => {
-    if (!requireAdminRole(request, reply))
+    if (!(await requirePlatformAdmin(request, reply)))
         return;
     const user = request.user;
     const { id } = request.params;
@@ -1883,14 +1892,14 @@ app.patch('/api/v1/admin/users/:id/role', async (request, reply) => {
 });
 // System Health & Telemetry
 app.get('/api/v1/admin/health', async (request, reply) => {
-    if (!requireAdminRole(request, reply))
+    if (!(await requirePlatformAdmin(request, reply)))
         return;
     const health = await getSystemHealthTelemetry();
     return reply.send(health);
 });
 // Cloud Backups
 app.post('/api/v1/admin/backups', async (request, reply) => {
-    if (!requireAdminRole(request, reply))
+    if (!(await requirePlatformAdmin(request, reply)))
         return;
     const user = request.user;
     try {
@@ -1902,14 +1911,14 @@ app.post('/api/v1/admin/backups', async (request, reply) => {
     }
 });
 app.get('/api/v1/admin/backups', async (request, reply) => {
-    if (!requireAdminRole(request, reply))
+    if (!(await requirePlatformAdmin(request, reply)))
         return;
     const backups = await listDatabaseBackups();
     return reply.send(backups);
 });
 // Download Backup File
 app.get('/api/v1/admin/backups/:filename', async (request, reply) => {
-    if (!requireAdminRole(request, reply))
+    if (!(await requirePlatformAdmin(request, reply)))
         return;
     const { filename } = request.params;
     // Security check: filename must match backup-*.db without directory traversal
@@ -1927,7 +1936,7 @@ app.get('/api/v1/admin/backups/:filename', async (request, reply) => {
 });
 // Sync Queue Inspector & Retry
 app.get('/api/v1/admin/sync/queue', async (request, reply) => {
-    if (!requireAdminRole(request, reply))
+    if (!(await requirePlatformAdmin(request, reply)))
         return;
     const status = request.query?.status;
     const limit = Math.min(Number(request.query?.limit ?? 100), 500);
@@ -1935,7 +1944,7 @@ app.get('/api/v1/admin/sync/queue', async (request, reply) => {
     return reply.send(items);
 });
 app.post('/api/v1/admin/sync/retry/:id', async (request, reply) => {
-    if (!requireAdminRole(request, reply))
+    if (!(await requirePlatformAdmin(request, reply)))
         return;
     const { id } = request.params;
     try {
@@ -1948,7 +1957,7 @@ app.post('/api/v1/admin/sync/retry/:id', async (request, reply) => {
 });
 // Audit Logs
 app.get('/api/v1/admin/audit-logs', async (request, reply) => {
-    if (!requireAdminRole(request, reply))
+    if (!(await requirePlatformAdmin(request, reply)))
         return;
     const businessId = request.query?.businessId;
     const limit = Math.min(Number(request.query?.limit ?? 100), 500);

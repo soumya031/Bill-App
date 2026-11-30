@@ -228,6 +228,7 @@ class AppDatabase {
     await _addColumnIfNotExists(db, 'invoices', 'custom_fields_json', "TEXT DEFAULT '{}'");
     await _addColumnIfNotExists(db, 'invoices', 'charges_json', "TEXT DEFAULT '[]'");
     await _addColumnIfNotExists(db, 'invoice_items', 'unit', 'TEXT');
+    await _addColumnIfNotExists(db, 'payments', 'status', "TEXT DEFAULT 'Cleared'");
 
     try {
       await db.execute('''

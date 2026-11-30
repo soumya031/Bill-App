@@ -1,4 +1,4 @@
-# PricePilot Bill
+# Billket
 
 Android-first Flutter billing app for invoices, inventory, customers, cash,
 bank activity, and reports.
@@ -63,7 +63,7 @@ Create an upload keystore and keep it outside source control. Then create
 storePassword=...
 keyPassword=...
 keyAlias=upload
-storeFile=C:/secure/pricepilot-upload.jks
+storeFile=C:/secure/billket-upload.jks
 ```
 
 Build the Play Store bundle:

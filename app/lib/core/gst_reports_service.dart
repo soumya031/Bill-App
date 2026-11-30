@@ -1084,7 +1084,7 @@ class GstReportsService {
     DateTime? to,
   }) async {
     final bizId = business.id!;
-    final entries = await Repository.instance.getGstr2bData(bizId, from: from, to: to);
+    final entries = await Repository.instance.getPurchaseRegister(bizId, from: from, to: to);
     final fp = formatFp(from ?? to ?? DateTime.now());
     final gstin = business.gstin?.trim().toUpperCase() ?? '29ABCDE1234F1Z5';
 
@@ -1180,7 +1180,7 @@ class GstReportsService {
     DateTime? to,
   }) async {
     final bizId = business.id!;
-    final entries = await Repository.instance.getGstr2bData(bizId, from: from, to: to);
+    final entries = await Repository.instance.getPurchaseRegister(bizId, from: from, to: to);
     final myState = resolveStateCode(gstin: business.gstin);
 
     final excel = xl.Excel.createExcel();
@@ -1287,7 +1287,7 @@ class GstReportsService {
     String periodLabel = 'Current Period',
   }) async {
     final bizId = business.id!;
-    final entries = await Repository.instance.getGstr2bData(bizId, from: from, to: to);
+    final entries = await Repository.instance.getPurchaseRegister(bizId, from: from, to: to);
 
     final doc = pw.Document();
     final mono = pw.Font.helvetica();

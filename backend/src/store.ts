@@ -14,7 +14,7 @@ export class InMemoryStore {
     this.users.push({
       id: 'user_1',
       name: 'Demo Owner',
-      email: 'owner@pricepilot.com',
+      email: 'owner@billket.example',
       passwordHash: '$2a$10$2nknM7sKjH2XQ2Lqvs8M9uNGz3rWq5xVg4sJmB4ZZx4fPj3i5QWc2',
       role: 'owner',
       createdAt: now,

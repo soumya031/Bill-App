@@ -29,6 +29,7 @@ class _Gstr2bScreenState extends State<Gstr2bScreen> {
   bool loading = true;
   List<Gstr2bEntry> allEntries = [];
   String filterTab = 'All';
+  String? loadError;
   Business? business;
 
   @override
@@ -39,8 +40,19 @@ class _Gstr2bScreenState extends State<Gstr2bScreen> {
 
   Future<void> _load() async {
     final bizId = context.read<Session>().businessId;
-    if (bizId == null) return;
-    setState(() => loading = true);
+    if (bizId == null) {
+      if (mounted) {
+        setState(() {
+          loading = false;
+          loadError = 'Select a business to view GST report data.';
+        });
+      }
+      return;
+    }
+    setState(() {
+      loading = true;
+      loadError = null;
+    });
 
     try {
       final b = await Repository.instance.getBusiness(bizId);
@@ -55,8 +67,13 @@ class _Gstr2bScreenState extends State<Gstr2bScreen> {
         allEntries = list;
         loading = false;
       });
-    } catch (_) {
-      if (mounted) setState(() => loading = false);
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          loadError = 'Could not load GSTR-2B data: $error';
+          loading = false;
+        });
+      }
     }
   }
 
@@ -165,83 +182,93 @@ class _Gstr2bScreenState extends State<Gstr2bScreen> {
               label: const Text('Export GSTR-2', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
             ),
           ),
-          IconButton(
-            tooltip: 'Sync Portal',
-            icon: const Icon(Icons.sync_rounded, color: StitchColors.primary),
-            onPressed: () {
-              showAppMessage(context, 'GSTR-2B synced with GSTN Portal');
-              _load();
-            },
-          ),
         ],
       ),
       body: loading
           ? const Center(child: CircularProgressIndicator())
-          : ListView(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 40),
-              children: [
-                // Top Bento Metric Cards
-                Row(
-                  children: [
-                    Expanded(
-                      child: _metricCard(
-                        'Matched Invoices',
-                        matchedCount.toString(),
-                        'ITC Ready',
-                        StitchColors.success,
-                        const Color(0xFFDCFCE7),
-                        Icons.check_circle_outline_rounded,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: _metricCard(
-                        'Mismatches',
-                        mismatchedCount.toString(),
-                        'Needs Review',
-                        const Color(0xFFD97706),
-                        const Color(0xFFFEF3C7),
-                        Icons.error_outline_rounded,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: _metricCard(
-                        'Missing in 2B',
-                        missingCount.toString(),
-                        'ITC Deferred',
-                        StitchColors.error,
-                        const Color(0xFFFEE2E2),
-                        Icons.warning_amber_rounded,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-
-                // Filter Tabs Bar
-                SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
+          : loadError != null
+              ? Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      _filterChip('All (${allEntries.length})', 'All'),
-                      const SizedBox(width: 8),
-                      _filterChip('Matched ($matchedCount)', 'Matched'),
-                      const SizedBox(width: 8),
-                      _filterChip('Mismatches ($mismatchedCount)', 'Mismatches'),
-                      const SizedBox(width: 8),
-                      _filterChip('Missing in 2B ($missingCount)', 'Missing'),
+                      Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Text(loadError!, textAlign: TextAlign.center),
+                      ),
+                      TextButton(onPressed: _load, child: const Text('Retry')),
                     ],
                   ),
-                ),
-                const SizedBox(height: 14),
+                )
+              : ListView(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 40),
+              children: [
+                if (allEntries.isNotEmpty) ...[
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _metricCard(
+                          'Matched Invoices',
+                          matchedCount.toString(),
+                          'ITC Ready',
+                          StitchColors.success,
+                          const Color(0xFFDCFCE7),
+                          Icons.check_circle_outline_rounded,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: _metricCard(
+                          'Mismatches',
+                          mismatchedCount.toString(),
+                          'Needs Review',
+                          const Color(0xFFD97706),
+                          const Color(0xFFFEF3C7),
+                          Icons.error_outline_rounded,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: _metricCard(
+                          'Missing in 2B',
+                          missingCount.toString(),
+                          'ITC Deferred',
+                          StitchColors.error,
+                          const Color(0xFFFEE2E2),
+                          Icons.warning_amber_rounded,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        _filterChip('All (${allEntries.length})', 'All'),
+                        const SizedBox(width: 8),
+                        _filterChip('Matched ($matchedCount)', 'Matched'),
+                        const SizedBox(width: 8),
+                        _filterChip('Mismatches ($mismatchedCount)', 'Mismatches'),
+                        const SizedBox(width: 8),
+                        _filterChip('Missing in 2B ($missingCount)', 'Missing'),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                ],
 
                 // Entries List
                 if (displayed.isEmpty)
                   Container(
                     padding: const EdgeInsets.all(32),
                     alignment: Alignment.center,
-                    child: const Text('No invoices in this category', style: TextStyle(color: StitchColors.textSecondary)),
+                    child: Text(
+                      allEntries.isEmpty
+                          ? 'No GSTR-2B portal data is available. GSTN connection and statement import are not supported yet.'
+                          : 'No invoices in this category',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: StitchColors.textSecondary),
+                    ),
                   )
                 else
                   ListView.separated(

@@ -1999,12 +1999,24 @@ class Repository {
           'business_id': businessId,
           'date': date,
           'account': 'purchases',
-          'debit': lineAmount + taxAmount,
+          'debit': lineAmount,
           'credit': 0,
           'ref_type': 'purchase',
           'ref_id': purchaseId,
           'note': '$name x${_qty(qty)} from $supplierName',
         });
+        if (taxAmount > 0) {
+          await txn.insert('ledger', {
+            'business_id': businessId,
+            'date': date,
+            'account': 'gst:input:pending',
+            'debit': taxAmount,
+            'credit': 0,
+            'ref_type': 'purchase',
+            'ref_id': purchaseId,
+            'note': 'Unverified purchase tax for $name from $supplierName',
+          });
+        }
       }
       resolvedTotal = total;
       await txn.update('expenses', {'amount': total}, where: 'id = ?', whereArgs: [purchaseId]);
@@ -2487,50 +2499,6 @@ class Repository {
       'updatedAt': DateTime.now().toIso8601String(),
     };
     await _enqueueSync(businessId, entity: 'expense', entityId: id, op: 'create', payload: jsonEncode(expMap));
-    return id;
-  }
-
-  Future<int> recordOtherIncome({
-    required int businessId,
-    required String category,
-    required int amount,
-    required String mode,
-    required String date,
-    String? description,
-    String? payer,
-  }) async {
-    final db = await _database;
-    final id = await db.insert('expenses', {
-      'business_id': businessId,
-      'category': category,
-      'amount': -amount, // Negative expense = Income
-      'mode': mode,
-      'date': date,
-      'description': 'Income: $description',
-      'vendor': payer,
-    });
-    await db.insert('ledger', {
-      'business_id': businessId,
-      'date': date,
-      'account': 'income:$category',
-      'debit': 0,
-      'credit': amount,
-      'ref_type': 'income',
-      'ref_id': id,
-      'note': description,
-    });
-    final account = mode == 'Cash' ? 'cash' : 'bank';
-    await db.insert('ledger', {
-      'business_id': businessId,
-      'date': date,
-      'account': account,
-      'debit': amount,
-      'credit': 0,
-      'ref_type': 'income',
-      'ref_id': id,
-      'note': description,
-    });
-    await _audit(businessId, action: 'create', entity: 'income', entityId: id);
     return id;
   }
 
@@ -3029,11 +2997,23 @@ class Repository {
           'date': ret.date,
           'account': 'purchases',
           'debit': 0,
-          'credit': ret.taxable + ret.tax,
+          'credit': ret.taxable,
           'ref_type': 'return',
           'ref_id': retId,
           'note': 'Purchase Return ${ret.number}',
         });
+        if (ret.tax > 0) {
+          await txn.insert('ledger', {
+            'business_id': bizId,
+            'date': ret.date,
+            'account': 'gst:input:pending',
+            'debit': 0,
+            'credit': ret.tax,
+            'ref_type': 'return',
+            'ref_id': retId,
+            'note': 'Unverified purchase tax reversal ${ret.number}',
+          });
+        }
       }
 
       return retId;
@@ -4525,6 +4505,67 @@ class Repository {
     }, where: 'id = ?', whereArgs: [id]);
   }
 
+  Future<void> bounceCheque(int paymentId) async {
+    final db = await _database;
+    final bizId = session.businessId!;
+    await db.transaction((txn) async {
+      final rows = await txn.query('payments', where: 'id = ?', whereArgs: [paymentId], limit: 1);
+      if (rows.isEmpty) return;
+      final p = Payment.fromMap(rows.first);
+      if (p.status == 'Bounced') return;
+
+      await txn.update('payments', {'status': 'Bounced'}, where: 'id = ?', whereArgs: [paymentId]);
+
+      final account = p.mode == 'Cash' ? 'cash' : 'bank';
+      final isCustomer = p.partyType == 'customer';
+      final partyAccount = isCustomer ? 'customer:${p.partyId}' : 'supplier:${p.partyId}';
+
+      if (isCustomer) {
+        await txn.insert('ledger', {
+          'business_id': bizId,
+          'date': todayIso(),
+          'account': account,
+          'debit': 0,
+          'credit': p.amount,
+          'note': 'Cheque Bounced (Reversal) - ${p.reference ?? ''}',
+          'ref_type': 'payment',
+          'ref_id': paymentId,
+        });
+        await txn.insert('ledger', {
+          'business_id': bizId,
+          'date': todayIso(),
+          'account': partyAccount,
+          'debit': p.amount,
+          'credit': 0,
+          'note': 'Cheque Bounced (Reversal) - ${p.reference ?? ''}',
+          'ref_type': 'payment',
+          'ref_id': paymentId,
+        });
+      } else {
+        await txn.insert('ledger', {
+          'business_id': bizId,
+          'date': todayIso(),
+          'account': account,
+          'debit': p.amount,
+          'credit': 0,
+          'note': 'Cheque Bounced (Reversal) - ${p.reference ?? ''}',
+          'ref_type': 'payment',
+          'ref_id': paymentId,
+        });
+        await txn.insert('ledger', {
+          'business_id': bizId,
+          'date': todayIso(),
+          'account': partyAccount,
+          'debit': 0,
+          'credit': p.amount,
+          'note': 'Cheque Bounced (Reversal) - ${p.reference ?? ''}',
+          'ref_type': 'payment',
+          'ref_id': paymentId,
+        });
+      }
+    });
+  }
+
   Future<int> resetFailedSyncRecords() async {
     final db = await _database;
     return await db.update('sync_queue', {
@@ -5862,45 +5903,11 @@ class Repository {
 
     final totalOutputTax = totalOutputCgst + totalOutputSgst + totalOutputIgst;
 
-    final expWhere = <String>["business_id = ? AND category = 'Purchase'"];
-    final expArgs = <Object?>[businessId];
-    if (fromDate != null) {
-      expWhere.add('date >= ?');
-      expArgs.add(fromDate);
-    }
-    if (toDate != null) {
-      expWhere.add('date <= ?');
-      expArgs.add(toDate);
-    }
-
-    final expRows = await db.query('expenses', where: expWhere.join(' AND '), whereArgs: expArgs);
-    int totalPurchasesTaxable = 0;
-    for (final e in expRows) {
-      totalPurchasesTaxable += (e['amount'] as num?)?.toInt() ?? 0;
-    }
-
     final itcRows = await db.rawQuery(
-      "SELECT COALESCE(SUM(debit), 0) AS itc FROM ledger WHERE business_id = ? AND account = 'gst:input' ${fromDate != null ? "AND date >= '$fromDate'" : ''} ${toDate != null ? "AND date <= '$toDate'" : ''}",
+      "SELECT COALESCE(SUM(debit - credit), 0) AS itc FROM ledger WHERE business_id = ? AND account = 'gst:input' ${fromDate != null ? "AND date >= '$fromDate'" : ''} ${toDate != null ? "AND date <= '$toDate'" : ''}",
       [businessId],
     );
-    int itcFromLedger = itcRows.isEmpty ? 0 : (itcRows.first['itc'] as num).toInt();
-    if (itcFromLedger == 0) {
-      final pTaxRows = await db.rawQuery('''
-        SELECT COALESCE(SUM(
-          CASE 
-            WHEN pi.tax > 100 THEN pi.tax 
-            WHEN pi.tax > 0 THEN (pi.taxable * pi.tax / 100)
-            ELSE 0 
-          END
-        ), 0) AS real_itc
-        FROM purchase_items pi
-        JOIN expenses e ON pi.purchase_id = e.id
-        WHERE e.business_id = ? AND e.category = 'Purchase'
-        ${fromDate != null ? "AND e.date >= '$fromDate'" : ''}
-        ${toDate != null ? "AND e.date <= '$toDate'" : ''}
-      ''', [businessId]);
-      itcFromLedger = pTaxRows.isEmpty ? 0 : (pTaxRows.first['real_itc'] as num).toInt();
-    }
+    final itcFromLedger = itcRows.isEmpty ? 0 : (itcRows.first['itc'] as num).toInt();
 
     final totalInputCgst = itcFromLedger ~/ 2;
     final totalInputSgst = itcFromLedger ~/ 2;
@@ -5917,6 +5924,12 @@ class Repository {
       [businessId],
     );
     final hsnCount = hsnRows.isEmpty ? 0 : (hsnRows.first['c'] as num).toInt();
+    final purchaseRows = await db.rawQuery(
+      "SELECT COALESCE(SUM(debit - credit), 0) AS taxable FROM ledger WHERE business_id = ? AND account = 'purchases' ${fromDate != null ? "AND date >= '$fromDate'" : ''} ${toDate != null ? "AND date <= '$toDate'" : ''}",
+      [businessId],
+    );
+    final totalPurchasesTaxable =
+        purchaseRows.isEmpty ? 0 : (purchaseRows.first['taxable'] as num).toInt();
 
     return GstTaxSummary(
       totalSalesTaxable: totalSalesTaxable,
@@ -5936,7 +5949,7 @@ class Repository {
       totalInvoices: invRows.length,
       b2bCount: b2bCount,
       b2cCount: b2cCount,
-      hsnCount: hsnCount > 0 ? hsnCount : 1,
+      hsnCount: hsnCount,
     );
   }
 
@@ -6110,6 +6123,12 @@ class Repository {
   }
 
   Future<List<Gstr2bEntry>> getGstr2bData(int businessId, {DateTime? from, DateTime? to}) async {
+    // GSTN portal statements are not imported or stored locally yet.
+    return const [];
+  }
+
+  /// Local purchase register (not GSTN portal data); feeds the GSTR-2 exports.
+  Future<List<Gstr2bEntry>> getPurchaseRegister(int businessId, {DateTime? from, DateTime? to}) async {
     final db = await _database;
     final where = <String>['business_id = ?', "category = 'Purchase'"];
     final args = <Object?>[businessId];

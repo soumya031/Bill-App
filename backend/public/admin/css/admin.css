@@ -1040,11 +1040,6 @@ label {
   margin-bottom: 1rem;
 }
 
-.auth-quick-dev {
-  margin-top: 1.25rem;
-  text-align: center;
-}
-
 /* Toast Notifications */
 .toast-container {
   position: fixed;

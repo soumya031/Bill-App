@@ -13,7 +13,7 @@ test('GET /health is public', async () => {
   assert.equal(response.statusCode, 200);
   assert.deepEqual(response.json(), {
     ok: true,
-    service: 'pricepilot-bill-backend',
+    service: 'billket-backend',
   });
 });
 

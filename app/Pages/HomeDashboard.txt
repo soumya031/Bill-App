@@ -112,7 +112,7 @@ class _HomeDashboardWidgetState extends State<HomeDashboardWidget> {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  'PricePilot Bill',
+                                  'Billket',
                                   style: FlutterFlowTheme.of(context)
                                       .titleLarge
                                       .override(

@@ -393,7 +393,7 @@ class _GstCenterScreenState extends State<GstCenterScreen> {
                               ),
                               const SizedBox(height: 4),
                               Text(
-                                'from ${formatPaise(s?.totalPurchasesTaxable ?? 0)} purchases',
+                                'Purchase tax is excluded until verified against GSTR-2B.',
                                 style: const TextStyle(fontSize: 11, color: StitchColors.textSecondary),
                               ),
                             ],
