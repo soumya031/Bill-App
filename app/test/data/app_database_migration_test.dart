@@ -29,8 +29,8 @@ void main() {
       upgraded = await databaseFactoryFfi.openDatabase(
         path,
         options: OpenDatabaseOptions(
-          version: 2,
-          onUpgrade: AppDatabase.onUpgrade,
+          version: 1,
+          onOpen: AppDatabase.instance.migrateForTesting,
         ),
       );
 

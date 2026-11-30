@@ -28,14 +28,45 @@ class _PartiesTabState extends State<PartiesTab> {
     return Column(children: [
       Padding(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-        child: SegmentedButton<int>(
-          showSelectedIcon: false,
-          segments: [
-            ButtonSegment(value: 0, label: Text(l10n.isHindi ? 'ग्राहक' : 'Customers')),
-            ButtonSegment(value: 1, label: Text(l10n.isHindi ? 'सप्लायर' : 'Suppliers')),
-          ],
-          selected: {segment},
-          onSelectionChanged: (s) => setState(() => segment = s.first),
+        child: SizedBox(
+          width: double.infinity,
+          child: SegmentedButton<int>(
+            showSelectedIcon: false,
+            expandedInsets: EdgeInsets.zero,
+            style: SegmentedButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              textStyle: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+            ),
+            segments: [
+              ButtonSegment(
+                value: 0,
+                label: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    l10n.text('customers'),
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ),
+              ButtonSegment(
+                value: 1,
+                label: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    l10n.text('suppliers'),
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ),
+            ],
+            selected: {segment},
+            onSelectionChanged: (s) => setState(() => segment = s.first),
+          ),
         ),
       ),
       Expanded(
@@ -100,7 +131,7 @@ class _CustomerListTabState extends State<CustomerListTab> {
               controller: search,
               onChanged: (v) => setState(() => query = v),
               decoration: InputDecoration(
-                hintText: context.l10n.isHindi ? 'ग्राहक या फोन खोजें' : 'Search customers or phone',
+                hintText: context.l10n.text('search_customers_or_phone'),
                 prefixIcon: const Icon(Icons.search_rounded, size: 20),
               ),
             ),
@@ -124,7 +155,7 @@ class _CustomerListTabState extends State<CustomerListTab> {
                 ? ListView(children: [
                     AppEmptyState(
                       icon: Icons.people_alt_outlined,
-                      title: context.l10n.isHindi ? 'कोई ग्राहक नहीं मिला' : 'No customers found',
+                      title: context.l10n.text('no_customers_found'),
                     )
                   ])
                 : ListView.builder(
@@ -254,7 +285,7 @@ class _SupplierListTabState extends State<SupplierListTab> {
               controller: search,
               onChanged: (v) => setState(() => query = v),
               decoration: InputDecoration(
-                hintText: context.l10n.isHindi ? 'सप्लायर खोजें' : 'Search suppliers',
+                hintText: context.l10n.text('search_suppliers'),
                 prefixIcon: const Icon(Icons.search_rounded, size: 20),
               ),
             ),
@@ -278,7 +309,7 @@ class _SupplierListTabState extends State<SupplierListTab> {
                 ? ListView(children: [
                     AppEmptyState(
                       icon: Icons.storefront_outlined,
-                      title: context.l10n.isHindi ? 'कोई सप्लायर नहीं मिला' : 'No suppliers found',
+                      title: context.l10n.text('no_suppliers_found'),
                     )
                   ])
                 : ListView.builder(

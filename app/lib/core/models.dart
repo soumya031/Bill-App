@@ -1,4 +1,6 @@
+import 'dart:convert';
 import 'money.dart';
+import 'session.dart';
 
 class Business {
   Business({
@@ -23,10 +25,27 @@ class Business {
     this.isComposition = false,
     this.invoicePrefix = 'INV',
     this.invoiceSequence = 0,
-    this.allowNegativeStock = false,
+    this.allowNegativeStock = true,
     this.fyStart = '2026-04-01',
     this.currency = 'INR',
     this.decimalPlaces = 2,
+    this.invoicePhone,
+    this.invoiceEmail,
+    this.termsSales,
+    this.termsQuotation,
+    this.termsPurchase,
+    this.termsChallan,
+    this.signatureText = 'Authorised Signatory',
+    this.showEmptySignatureBox = true,
+    this.showPaymentQr = true,
+    this.bankAccountId,
+    this.quotationPrefix = 'EST',
+    this.quotationSequence = 0,
+    this.purchasePrefix = 'PUR',
+    this.purchaseSequence = 0,
+    this.subscriptionTier = 'free',
+    this.subscriptionStatus = 'active',
+    this.subscriptionExpiresAt,
   });
 
   final int? id;
@@ -54,8 +73,134 @@ class Business {
   String fyStart;
   String currency;
   int decimalPlaces;
+  String? invoicePhone;
+  String? invoiceEmail;
+  String? termsSales;
+  String? termsQuotation;
+  String? termsPurchase;
+  String? termsChallan;
+  String signatureText;
+  bool showEmptySignatureBox;
+  bool showPaymentQr;
+  int? bankAccountId;
+  String quotationPrefix;
+  int quotationSequence;
+  String purchasePrefix;
+  int purchaseSequence;
+  String subscriptionTier;
+  String subscriptionStatus;
+  String? subscriptionExpiresAt;
 
   int get nextSequence => invoiceSequence + 1;
+  int get nextQuotationSequence => quotationSequence + 1;
+  int get nextPurchaseSequence => purchaseSequence + 1;
+
+  String get displayInvoicePhone => (invoicePhone != null && invoicePhone!.trim().isNotEmpty)
+      ? invoicePhone!.trim()
+      : (phone ?? '');
+
+  String get displayInvoiceEmail => (invoiceEmail != null && invoiceEmail!.trim().isNotEmpty)
+      ? invoiceEmail!.trim()
+      : (email ?? '');
+
+  String get formattedAddress {
+    final parts = [
+      if (address != null && address!.trim().isNotEmpty) address!.trim(),
+      if (city != null && city!.trim().isNotEmpty) city!.trim(),
+      if (state != null && state!.trim().isNotEmpty) state!.trim(),
+      if (pinCode != null && pinCode!.trim().isNotEmpty) 'PIN: ${pinCode!.trim()}',
+    ];
+    return parts.join(', ');
+  }
+
+  Business copyWith({
+    int? id,
+    String? name,
+    String? ownerName,
+    String? phone,
+    String? email,
+    String? address,
+    String? state,
+    String? city,
+    String? pinCode,
+    String? country,
+    String? logoPath,
+    String? signaturePath,
+    String? website,
+    String? gstin,
+    String? pan,
+    String? industry,
+    String? upiId,
+    bool? taxRegistered,
+    bool? isComposition,
+    String? invoicePrefix,
+    int? invoiceSequence,
+    bool? allowNegativeStock,
+    String? fyStart,
+    String? currency,
+    int? decimalPlaces,
+    String? invoicePhone,
+    String? invoiceEmail,
+    String? termsSales,
+    String? termsQuotation,
+    String? termsPurchase,
+    String? termsChallan,
+    String? signatureText,
+    bool? showEmptySignatureBox,
+    bool? showPaymentQr,
+    int? bankAccountId,
+    String? quotationPrefix,
+    int? quotationSequence,
+    String? purchasePrefix,
+    int? purchaseSequence,
+    String? subscriptionTier,
+    String? subscriptionStatus,
+    String? subscriptionExpiresAt,
+  }) =>
+      Business(
+        id: id ?? this.id,
+        name: name ?? this.name,
+        ownerName: ownerName ?? this.ownerName,
+        phone: phone ?? this.phone,
+        email: email ?? this.email,
+        address: address ?? this.address,
+        state: state ?? this.state,
+        city: city ?? this.city,
+        pinCode: pinCode ?? this.pinCode,
+        country: country ?? this.country,
+        logoPath: logoPath ?? this.logoPath,
+        signaturePath: signaturePath ?? this.signaturePath,
+        website: website ?? this.website,
+        gstin: gstin ?? this.gstin,
+        pan: pan ?? this.pan,
+        industry: industry ?? this.industry,
+        upiId: upiId ?? this.upiId,
+        taxRegistered: taxRegistered ?? this.taxRegistered,
+        isComposition: isComposition ?? this.isComposition,
+        invoicePrefix: invoicePrefix ?? this.invoicePrefix,
+        invoiceSequence: invoiceSequence ?? this.invoiceSequence,
+        allowNegativeStock: allowNegativeStock ?? this.allowNegativeStock,
+        fyStart: fyStart ?? this.fyStart,
+        currency: currency ?? this.currency,
+        decimalPlaces: decimalPlaces ?? this.decimalPlaces,
+        invoicePhone: invoicePhone ?? this.invoicePhone,
+        invoiceEmail: invoiceEmail ?? this.invoiceEmail,
+        termsSales: termsSales ?? this.termsSales,
+        termsQuotation: termsQuotation ?? this.termsQuotation,
+        termsPurchase: termsPurchase ?? this.termsPurchase,
+        termsChallan: termsChallan ?? this.termsChallan,
+        signatureText: signatureText ?? this.signatureText,
+        showEmptySignatureBox: showEmptySignatureBox ?? this.showEmptySignatureBox,
+        showPaymentQr: showPaymentQr ?? this.showPaymentQr,
+        bankAccountId: bankAccountId ?? this.bankAccountId,
+        quotationPrefix: quotationPrefix ?? this.quotationPrefix,
+        quotationSequence: quotationSequence ?? this.quotationSequence,
+        purchasePrefix: purchasePrefix ?? this.purchasePrefix,
+        purchaseSequence: purchaseSequence ?? this.purchaseSequence,
+        subscriptionTier: subscriptionTier ?? this.subscriptionTier,
+        subscriptionStatus: subscriptionStatus ?? this.subscriptionStatus,
+        subscriptionExpiresAt: subscriptionExpiresAt ?? this.subscriptionExpiresAt,
+      );
 
   Map<String, Object?> toMap() => {
         'name': name,
@@ -81,6 +226,23 @@ class Business {
         'allow_negative_stock': allowNegativeStock ? 1 : 0,
         'fy_start': fyStart,
         'currency': currency,
+        'invoice_phone': invoicePhone,
+        'invoice_email': invoiceEmail,
+        'terms_sales': termsSales,
+        'terms_quotation': termsQuotation,
+        'terms_purchase': termsPurchase,
+        'terms_challan': termsChallan,
+        'signature_text': signatureText,
+        'show_empty_signature_box': showEmptySignatureBox ? 1 : 0,
+        'show_payment_qr': showPaymentQr ? 1 : 0,
+        'bank_account_id': bankAccountId,
+        'quotation_prefix': quotationPrefix,
+        'quotation_sequence': quotationSequence,
+        'purchase_prefix': purchasePrefix,
+        'purchase_sequence': purchaseSequence,
+        'subscription_tier': subscriptionTier,
+        'subscription_status': subscriptionStatus,
+        'subscription_expires_at': subscriptionExpiresAt,
       };
 
   static Business fromMap(Map<String, Object?> map) => Business(
@@ -105,9 +267,26 @@ class Business {
         isComposition: (map['composition_scheme'] as int? ?? 0) == 1,
         invoicePrefix: map['invoice_prefix'] as String? ?? 'INV',
         invoiceSequence: (map['invoice_sequence'] as num?)?.toInt() ?? 0,
-        allowNegativeStock: (map['allow_negative_stock'] as int? ?? 0) == 1,
+        allowNegativeStock: (map['allow_negative_stock'] as int? ?? 1) == 1,
         fyStart: map['fy_start'] as String? ?? '2026-04-01',
         currency: map['currency'] as String? ?? 'INR',
+        invoicePhone: map['invoice_phone'] as String?,
+        invoiceEmail: map['invoice_email'] as String?,
+        termsSales: map['terms_sales'] as String?,
+        termsQuotation: map['terms_quotation'] as String?,
+        termsPurchase: map['terms_purchase'] as String?,
+        termsChallan: map['terms_challan'] as String?,
+        signatureText: map['signature_text'] as String? ?? 'Authorised Signatory',
+        showEmptySignatureBox: (map['show_empty_signature_box'] as int? ?? 1) == 1,
+        showPaymentQr: (map['show_payment_qr'] as int? ?? 1) == 1,
+        bankAccountId: map['bank_account_id'] as int?,
+        quotationPrefix: map['quotation_prefix'] as String? ?? 'EST',
+        quotationSequence: (map['quotation_sequence'] as num?)?.toInt() ?? 0,
+        purchasePrefix: map['purchase_prefix'] as String? ?? 'PUR',
+        purchaseSequence: (map['purchase_sequence'] as num?)?.toInt() ?? 0,
+        subscriptionTier: map['subscription_tier'] as String? ?? 'free',
+        subscriptionStatus: map['subscription_status'] as String? ?? 'active',
+        subscriptionExpiresAt: map['subscription_expires_at'] as String?,
       );
 }
 
@@ -118,7 +297,8 @@ class Customer {
     this.phone,
     this.whatsapp,
     this.email,
-    this.billingAddress,
+    String? address,
+    String? billingAddress,
     this.shippingAddress,
     this.gstin,
     this.pan,
@@ -133,7 +313,7 @@ class Customer {
     this.notes,
     this.loyaltyPoints = 0,
     this.inactive = false,
-  });
+  }) : billingAddress = billingAddress ?? address;
   final int? id;
   String name;
   String? phone;
@@ -154,6 +334,8 @@ class Customer {
   String? notes;
   int loyaltyPoints = 0;
   bool inactive;
+
+  String? get address => billingAddress ?? shippingAddress;
 
   Map<String, Object?> toMap() => {
         'name': name,
@@ -287,13 +469,16 @@ class Product {
     this.hasSerial = false,
     this.imagePath,
     this.description,
+    this.expiryDate,
     this.inactive = false,
+    this.barcodeEnabled = false,
   });
   final int? id;
   String name;
   String? sku;
   String? itemCode;
   String? barcode;
+  bool barcodeEnabled;
   String? category;
   String? brand;
   String? hsn;
@@ -313,6 +498,7 @@ class Product {
   bool hasSerial;
   String? imagePath;
   String? description;
+  String? expiryDate;
   bool inactive;
 
   bool get low => stock > 0 && stock <= lowStockThreshold;
@@ -342,7 +528,9 @@ class Product {
         'has_serial': hasSerial ? 1 : 0,
         'image_path': imagePath,
         'description': description,
+        'expiry_date': expiryDate,
         'inactive': inactive ? 1 : 0,
+        'barcode_enabled': barcodeEnabled ? 1 : 0,
       };
 
   static Product fromMap(Map<String, Object?> map) => Product(
@@ -351,6 +539,7 @@ class Product {
         sku: map['sku'] as String?,
         itemCode: map['item_code'] as String?,
         barcode: map['barcode'] as String?,
+        barcodeEnabled: (map['barcode_enabled'] as int? ?? ((map['barcode'] as String?)?.trim().isNotEmpty == true ? 1 : 0)) == 1,
         category: map['category'] as String?,
         brand: map['brand'] as String?,
         hsn: map['hsn'] as String?,
@@ -370,7 +559,49 @@ class Product {
         hasSerial: (map['has_serial'] as int? ?? 0) == 1,
         imagePath: map['image_path'] as String?,
         description: map['description'] as String?,
+        expiryDate: map['expiry_date'] as String?,
         inactive: (map['inactive'] as int? ?? 0) == 1,
+      );
+}
+
+class InvoiceCharge {
+  InvoiceCharge({
+    String? id,
+    required this.name,
+    required this.amount,
+    this.gstRate = 0,
+    this.hsn,
+    this.chargeType = 'charge',
+  }) : id = id ?? DateTime.now().microsecondsSinceEpoch.toString();
+
+  final String id;
+  String name;
+  int amount; // in paise
+  int gstRate;
+  String? hsn;
+  String chargeType; // 'charge' or 'tcs'
+
+  bool get isTcs => chargeType == 'tcs' || name.toLowerCase().contains('tcs');
+
+  int get taxAmount => gstRate > 0 ? (amount * gstRate / 100).round() : 0;
+  int get totalAmount => amount + taxAmount;
+
+  Map<String, dynamic> toMap() => {
+        'id': id,
+        'name': name,
+        'amount': amount,
+        'gst_rate': gstRate,
+        'hsn': hsn,
+        'charge_type': chargeType,
+      };
+
+  factory InvoiceCharge.fromMap(Map<String, dynamic> map) => InvoiceCharge(
+        id: map['id']?.toString(),
+        name: map['name'] as String? ?? 'Charge',
+        amount: (map['amount'] as num?)?.toInt() ?? 0,
+        gstRate: (map['gst_rate'] as num?)?.toInt() ?? 0,
+        hsn: map['hsn'] as String?,
+        chargeType: map['charge_type'] as String? ?? 'charge',
       );
 }
 
@@ -432,20 +663,34 @@ class InvoiceLine {
         unit: map['unit'] as String?,
       );
 
-  InvoiceLine copyWith({double? quantity}) => InvoiceLine(
-        productId: productId,
-        name: name,
-        hsn: hsn,
-        gstRate: gstRate,
+  InvoiceLine copyWith({
+    int? productId,
+    String? name,
+    String? hsn,
+    int? gstRate,
+    double? quantity,
+    int? price,
+    int? discount,
+    double? discountPercent,
+    int? taxable,
+    int? tax,
+    String? unit,
+    String? batchNumber,
+    String? serialNumber,
+  }) => InvoiceLine(
+        productId: productId ?? this.productId,
+        name: name ?? this.name,
+        hsn: hsn ?? this.hsn,
+        gstRate: gstRate ?? this.gstRate,
         quantity: quantity ?? this.quantity,
-        price: price,
-        discount: discount,
-        discountPercent: discountPercent,
-        taxable: taxable,
-        tax: tax,
-        unit: unit,
-        batchNumber: batchNumber,
-        serialNumber: serialNumber,
+        price: price ?? this.price,
+        discount: discount ?? this.discount,
+        discountPercent: discountPercent ?? this.discountPercent,
+        taxable: taxable ?? this.taxable,
+        tax: tax ?? this.tax,
+        unit: unit ?? this.unit,
+        batchNumber: batchNumber ?? this.batchNumber,
+        serialNumber: serialNumber ?? this.serialNumber,
       );
 }
 
@@ -540,6 +785,9 @@ class Invoice {
     required this.number,
     this.customerId,
     this.customerName,
+    this.billingAddress,
+    this.customerPhone,
+    this.customerGstin,
     required this.date,
     this.dueDate,
     this.gstType = 'gst',
@@ -562,12 +810,28 @@ class Invoice {
     this.eWayBillNumber,
     this.isRecurring = false,
     this.lines = const [],
+    this.charges = const [],
+    this.shipToName,
+    this.shipToAddress,
+    this.shipToState,
+    this.shipToPincode,
+    this.placeOfSupply,
+    this.poNumber,
+    this.poDate,
+    this.vehicleNumber,
+    this.ewayBillNumber,
+    this.lrRrNumber,
+    this.reverseCharge = false,
+    this.customFieldsJson = '{}',
   });
   final int? id;
   final int? businessId;
   String number;
   int? customerId;
   String? customerName;
+  String? billingAddress;
+  String? customerPhone;
+  String? customerGstin;
   String date;
   String? dueDate;
   String gstType;
@@ -590,16 +854,69 @@ class Invoice {
   String? eWayBillNumber;
   bool isRecurring;
   List<InvoiceLine> lines;
+  List<InvoiceCharge> charges;
+  String? shipToName;
+  String? shipToAddress;
+  String? shipToState;
+  String? shipToPincode;
+  String? placeOfSupply;
+  String? poNumber;
+  String? poDate;
+  String? vehicleNumber;
+  String? ewayBillNumber;
+  String? lrRrNumber;
+  bool reverseCharge = false;
+  String customFieldsJson = '{}';
 
   Money get outstanding => Money(total - amountPaid);
 
   bool get isCredit => status == 'Unpaid' || status == 'Partially paid';
 
-  Map<String, Object?> toMap() => {
+  Map<String, dynamic> get customFields {
+    try {
+      final decoded = jsonDecode(customFieldsJson);
+      if (decoded is Map<String, dynamic>) return decoded;
+    } catch (_) {}
+    return {};
+  }
+
+  String? get ackNo => customFields['ack_no'] as String?;
+  String? get ackDate => customFields['ack_date'] as String?;
+  String? get signedQrCode => customFields['signed_qr_code'] as String?;
+  String? get einvoiceStatus => customFields['einvoice_status'] as String?;
+  bool get hasEInvoice => irn != null && irn!.trim().isNotEmpty && einvoiceStatus != 'CNL';
+
+  String? get ewbDate => customFields['ewb_date'] as String?;
+  String? get ewbValidUntil => customFields['ewb_valid_until'] as String?;
+  String? get ewbStatus => customFields['ewb_status'] as String?;
+  String? get transporterName => customFields['transporter_name'] as String?;
+  int? get distanceKm => (customFields['distance_km'] as num?)?.toInt();
+  bool get hasEWayBill => ewayBillNumber != null && ewayBillNumber!.trim().isNotEmpty && ewbStatus != 'CNL';
+
+  Map<String, Object?> toMap() {
+    Map<String, dynamic> cf = {};
+    try {
+      final decoded = jsonDecode(customFieldsJson);
+      if (decoded is Map<String, dynamic>) cf = Map<String, dynamic>.from(decoded);
+    } catch (_) {}
+    if (billingAddress != null && billingAddress!.isNotEmpty) {
+      cf['billing_address'] = billingAddress;
+    }
+    if (customerPhone != null && customerPhone!.isNotEmpty) {
+      cf['customer_phone'] = customerPhone;
+    }
+    if (customerGstin != null && customerGstin!.isNotEmpty) {
+      cf['customer_gstin'] = customerGstin;
+    }
+
+    return {
         'business_id': businessId,
         'number': number,
         'customer_id': customerId,
         'customer_name': customerName,
+        'billing_address': billingAddress,
+        'customer_phone': customerPhone,
+        'customer_gstin': customerGstin,
         'date': date,
         'due_date': dueDate,
         'gst_type': gstType,
@@ -621,7 +938,21 @@ class Invoice {
         'irn': irn,
         'eway_bill_number': eWayBillNumber,
         'is_recurring': isRecurring ? 1 : 0,
+        'ship_to_name': shipToName,
+        'ship_to_address': shipToAddress,
+        'ship_to_state': shipToState,
+        'ship_to_pincode': shipToPincode,
+        'place_of_supply': placeOfSupply,
+        'po_number': poNumber,
+        'po_date': poDate,
+        'vehicle_number': vehicleNumber,
+        'eway_bill_number': ewayBillNumber,
+        'lr_rr_number': lrRrNumber,
+        'reverse_charge': reverseCharge ? 1 : 0,
+        'custom_fields_json': jsonEncode(cf),
+        'charges_json': jsonEncode(charges.map((c) => c.toMap()).toList()),
       };
+  }
 
   static Invoice fromMap(Map<String, Object?> map) => Invoice(
         id: map['id'] as int?,
@@ -629,6 +960,45 @@ class Invoice {
         number: map['number'] as String? ?? '',
         customerId: map['customer_id'] as int?,
         customerName: map['customer_name'] as String?,
+        billingAddress: (map['billing_address'] as String?) ??
+            (() {
+              try {
+                final raw = map['custom_fields_json'] as String?;
+                if (raw != null && raw.isNotEmpty) {
+                  final decoded = jsonDecode(raw);
+                  if (decoded is Map<String, dynamic>) {
+                    return decoded['billing_address'] as String?;
+                  }
+                }
+              } catch (_) {}
+              return null;
+            })(),
+        customerPhone: (map['customer_phone'] as String?) ??
+            (() {
+              try {
+                final raw = map['custom_fields_json'] as String?;
+                if (raw != null && raw.isNotEmpty) {
+                  final decoded = jsonDecode(raw);
+                  if (decoded is Map<String, dynamic>) {
+                    return decoded['customer_phone'] as String?;
+                  }
+                }
+              } catch (_) {}
+              return null;
+            })(),
+        customerGstin: (map['customer_gstin'] as String?) ??
+            (() {
+              try {
+                final raw = map['custom_fields_json'] as String?;
+                if (raw != null && raw.isNotEmpty) {
+                  final decoded = jsonDecode(raw);
+                  if (decoded is Map<String, dynamic>) {
+                    return decoded['customer_gstin'] as String?;
+                  }
+                }
+              } catch (_) {}
+              return null;
+            })(),
         date: map['date'] as String? ?? '',
         dueDate: map['due_date'] as String?,
         gstType: map['gst_type'] as String? ?? 'gst',
@@ -650,6 +1020,232 @@ class Invoice {
         irn: map['irn'] as String?,
         eWayBillNumber: map['eway_bill_number'] as String?,
         isRecurring: (map['is_recurring'] as int? ?? 0) == 1,
+        charges: () {
+          try {
+            final raw = map['charges_json'] as String?;
+            if (raw != null && raw.isNotEmpty) {
+              final decoded = jsonDecode(raw);
+              if (decoded is List) {
+                return decoded
+                    .whereType<Map<String, dynamic>>()
+                    .map(InvoiceCharge.fromMap)
+                    .toList();
+              }
+            }
+          } catch (_) {}
+          return <InvoiceCharge>[];
+        }(),
+        shipToName: map['ship_to_name'] as String?,
+        shipToAddress: map['ship_to_address'] as String?,
+        shipToState: map['ship_to_state'] as String?,
+        shipToPincode: map['ship_to_pincode'] as String?,
+        placeOfSupply: map['place_of_supply'] as String?,
+        poNumber: map['po_number'] as String?,
+        poDate: map['po_date'] as String?,
+        vehicleNumber: map['vehicle_number'] as String?,
+        ewayBillNumber: map['eway_bill_number'] as String?,
+        lrRrNumber: map['lr_rr_number'] as String?,
+        reverseCharge: (map['reverse_charge'] as int? ?? 0) == 1,
+        customFieldsJson: map['custom_fields_json'] as String? ?? '{}',
+      );
+}
+
+class InvoiceCustomizationSettings {
+  InvoiceCustomizationSettings({
+    this.id = 'default',
+    this.businessId = 0,
+    this.themeStyle = 'classic_grid',
+    this.primaryColorHex = '#1E3A8A',
+    this.showHsnColumn = true,
+    this.showUnitColumn = true,
+    this.showDiscountColumn = true,
+    this.showTaxColumn = true,
+    this.showHsnSummaryTable = true,
+    this.showBankDetails = true,
+    this.showUpiQr = true,
+    this.showSignatureBox = true,
+    this.showShipTo = true,
+    this.showPoDetails = false,
+    this.showVehicleDetails = false,
+    this.showPan = true,
+    this.showPhone = true,
+    this.showEmail = true,
+    this.showAddress = true,
+    this.showGstin = true,
+    this.showTerms = true,
+    this.showDeclaration = true,
+    this.bankQrPlacement = 'left',
+    this.signaturePlacement = 'right',
+    this.logoPlacement = 'left',
+    this.signatureImagePath,
+    this.declarationText =
+        'We declare that this invoice shows the actual price of the goods/services described and that all particulars are true and correct.',
+    this.customTitleOverride,
+    this.businessNameOverride,
+    DateTime? updatedAt,
+  }) : updatedAt = updatedAt ?? DateTime.now();
+
+  final String id;
+  final int businessId;
+  String themeStyle; // 'tally', 'classic_grid', 'a5_landscape', 'billbook_stylish', 'modern_minimal', 'gst_tax_pro', 'compact_pos'
+  String primaryColorHex;
+  bool showHsnColumn;
+  bool showUnitColumn;
+  bool showDiscountColumn;
+  bool showTaxColumn;
+  bool showHsnSummaryTable;
+  bool showBankDetails;
+  bool showUpiQr;
+  bool showSignatureBox;
+  bool showShipTo;
+  bool showPoDetails;
+  bool showVehicleDetails;
+  bool showPan;
+  bool showPhone;
+  bool showEmail;
+  bool showAddress;
+  bool showGstin;
+  bool showTerms;
+  bool showDeclaration;
+  String bankQrPlacement; // 'left', 'right', 'bottom'
+  String signaturePlacement; // 'right', 'left'
+  String logoPlacement; // 'left', 'center', 'right', 'hidden'
+  String? signatureImagePath;
+  String declarationText;
+  String? customTitleOverride;
+  String? businessNameOverride;
+  DateTime updatedAt;
+
+  Map<String, Object?> toMap() => {
+        'id': id,
+        'business_id': businessId,
+        'theme_style': themeStyle,
+        'primary_color_hex': primaryColorHex,
+        'show_hsn_column': showHsnColumn ? 1 : 0,
+        'show_unit_column': showUnitColumn ? 1 : 0,
+        'show_discount_column': showDiscountColumn ? 1 : 0,
+        'show_tax_column': showTaxColumn ? 1 : 0,
+        'show_hsn_summary_table': showHsnSummaryTable ? 1 : 0,
+        'show_bank_details': showBankDetails ? 1 : 0,
+        'show_upi_qr': showUpiQr ? 1 : 0,
+        'show_signature_box': showSignatureBox ? 1 : 0,
+        'show_ship_to': showShipTo ? 1 : 0,
+        'show_po_details': showPoDetails ? 1 : 0,
+        'show_vehicle_details': showVehicleDetails ? 1 : 0,
+        'show_pan': showPan ? 1 : 0,
+        'show_phone': showPhone ? 1 : 0,
+        'show_email': showEmail ? 1 : 0,
+        'show_address': showAddress ? 1 : 0,
+        'show_gstin': showGstin ? 1 : 0,
+        'show_terms': showTerms ? 1 : 0,
+        'show_declaration': showDeclaration ? 1 : 0,
+        'bank_qr_placement': bankQrPlacement,
+        'signature_placement': signaturePlacement,
+        'logo_placement': logoPlacement,
+        'signature_image_path': signatureImagePath,
+        'declaration_text': declarationText,
+        'custom_title_override': customTitleOverride,
+        'business_name_override': businessNameOverride,
+        'updated_at': updatedAt.toIso8601String(),
+      };
+
+  static InvoiceCustomizationSettings fromMap(Map<String, Object?> map) =>
+      InvoiceCustomizationSettings(
+        id: map['id'] as String? ?? 'default',
+        businessId: (map['business_id'] as num?)?.toInt() ?? 0,
+        themeStyle: map['theme_style'] as String? ?? 'classic_grid',
+        primaryColorHex: map['primary_color_hex'] as String? ?? '#1E3A8A',
+        showHsnColumn: (map['show_hsn_column'] as int? ?? 1) == 1,
+        showUnitColumn: (map['show_unit_column'] as int? ?? 1) == 1,
+        showDiscountColumn: (map['show_discount_column'] as int? ?? 1) == 1,
+        showTaxColumn: (map['show_tax_column'] as int? ?? 1) == 1,
+        showHsnSummaryTable: (map['show_hsn_summary_table'] as int? ?? 1) == 1,
+        showBankDetails: (map['show_bank_details'] as int? ?? 1) == 1,
+        showUpiQr: (map['show_upi_qr'] as int? ?? 1) == 1,
+        showSignatureBox: (map['show_signature_box'] as int? ?? 1) == 1,
+        showShipTo: (map['show_ship_to'] as int? ?? 1) == 1,
+        showPoDetails: (map['show_po_details'] as int? ?? 0) == 1,
+        showVehicleDetails: (map['show_vehicle_details'] as int? ?? 0) == 1,
+        showPan: (map['show_pan'] as int? ?? 1) == 1,
+        showPhone: (map['show_phone'] as int? ?? 1) == 1,
+        showEmail: (map['show_email'] as int? ?? 1) == 1,
+        showAddress: (map['show_address'] as int? ?? 1) == 1,
+        showGstin: (map['show_gstin'] as int? ?? 1) == 1,
+        showTerms: (map['show_terms'] as int? ?? 1) == 1,
+        showDeclaration: (map['show_declaration'] as int? ?? 1) == 1,
+        bankQrPlacement: map['bank_qr_placement'] as String? ?? 'left',
+        signaturePlacement: map['signature_placement'] as String? ?? 'right',
+        logoPlacement: map['logo_placement'] as String? ?? 'left',
+        signatureImagePath: map['signature_image_path'] as String?,
+        declarationText: map['declaration_text'] as String? ??
+            'We declare that this invoice shows the actual price of the goods/services described and that all particulars are true and correct.',
+        customTitleOverride: map['custom_title_override'] as String?,
+        businessNameOverride: map['business_name_override'] as String?,
+        updatedAt: map['updated_at'] != null
+            ? DateTime.tryParse(map['updated_at'] as String) ?? DateTime.now()
+            : DateTime.now(),
+      );
+
+  InvoiceCustomizationSettings copyWith({
+    String? themeStyle,
+    String? primaryColorHex,
+    bool? showHsnColumn,
+    bool? showUnitColumn,
+    bool? showDiscountColumn,
+    bool? showTaxColumn,
+    bool? showHsnSummaryTable,
+    bool? showBankDetails,
+    bool? showUpiQr,
+    bool? showSignatureBox,
+    bool? showShipTo,
+    bool? showPoDetails,
+    bool? showVehicleDetails,
+    bool? showPan,
+    bool? showPhone,
+    bool? showEmail,
+    bool? showAddress,
+    bool? showGstin,
+    bool? showTerms,
+    bool? showDeclaration,
+    String? bankQrPlacement,
+    String? signaturePlacement,
+    String? logoPlacement,
+    String? signatureImagePath,
+    String? declarationText,
+    String? customTitleOverride,
+    String? businessNameOverride,
+  }) =>
+      InvoiceCustomizationSettings(
+        id: id,
+        businessId: businessId,
+        themeStyle: themeStyle ?? this.themeStyle,
+        primaryColorHex: primaryColorHex ?? this.primaryColorHex,
+        showHsnColumn: showHsnColumn ?? this.showHsnColumn,
+        showUnitColumn: showUnitColumn ?? this.showUnitColumn,
+        showDiscountColumn: showDiscountColumn ?? this.showDiscountColumn,
+        showTaxColumn: showTaxColumn ?? this.showTaxColumn,
+        showHsnSummaryTable: showHsnSummaryTable ?? this.showHsnSummaryTable,
+        showBankDetails: showBankDetails ?? this.showBankDetails,
+        showUpiQr: showUpiQr ?? this.showUpiQr,
+        showSignatureBox: showSignatureBox ?? this.showSignatureBox,
+        showShipTo: showShipTo ?? this.showShipTo,
+        showPoDetails: showPoDetails ?? this.showPoDetails,
+        showVehicleDetails: showVehicleDetails ?? this.showVehicleDetails,
+        showPan: showPan ?? this.showPan,
+        showPhone: showPhone ?? this.showPhone,
+        showEmail: showEmail ?? this.showEmail,
+        showAddress: showAddress ?? this.showAddress,
+        showGstin: showGstin ?? this.showGstin,
+        showTerms: showTerms ?? this.showTerms,
+        showDeclaration: showDeclaration ?? this.showDeclaration,
+        bankQrPlacement: bankQrPlacement ?? this.bankQrPlacement,
+        signaturePlacement: signaturePlacement ?? this.signaturePlacement,
+        logoPlacement: logoPlacement ?? this.logoPlacement,
+        signatureImagePath: signatureImagePath ?? this.signatureImagePath,
+        declarationText: declarationText ?? this.declarationText,
+        customTitleOverride: customTitleOverride ?? this.customTitleOverride,
+        businessNameOverride: businessNameOverride ?? this.businessNameOverride,
+        updatedAt: DateTime.now(),
       );
 }
 
@@ -757,6 +1353,42 @@ class PurchaseOrder {
       );
 }
 
+class PurchaseBill {
+  PurchaseBill({
+    this.id,
+    this.businessId,
+    required this.number,
+    this.supplierId,
+    this.supplierName,
+    this.supplierGstin,
+    this.supplierPhone,
+    this.supplierAddress,
+    required this.date,
+    this.total = 0,
+    this.amountPaid = 0,
+    this.outstanding = 0,
+    this.paymentMode = 'Cash',
+    this.notes,
+    this.lines = const [],
+  });
+
+  final int? id;
+  final int? businessId;
+  String number;
+  int? supplierId;
+  String? supplierName;
+  String? supplierGstin;
+  String? supplierPhone;
+  String? supplierAddress;
+  String date;
+  int total; // in paise
+  int amountPaid; // in paise
+  int outstanding; // in paise
+  String paymentMode;
+  String? notes;
+  List<InvoiceLine> lines;
+}
+
 class DeliveryChallan {
   DeliveryChallan({
     this.id,
@@ -769,6 +1401,10 @@ class DeliveryChallan {
     this.transportDetails,
     this.status = 'Pending',
     this.lines = const [],
+    this.invoiceId,
+    this.invoiceNumber,
+    this.vehicleNo,
+    this.notes,
   });
   final int? id;
   final int? businessId;
@@ -780,6 +1416,10 @@ class DeliveryChallan {
   String? transportDetails;
   String status;
   List<InvoiceLine> lines;
+  int? invoiceId;
+  String? invoiceNumber;
+  String? vehicleNo;
+  String? notes;
 
   Map<String, Object?> toMap() => {
         'business_id': businessId,
@@ -790,6 +1430,10 @@ class DeliveryChallan {
         'address': address,
         'transport_details': transportDetails,
         'status': status,
+        'invoice_id': invoiceId,
+        'invoice_number': invoiceNumber,
+        'vehicle_no': vehicleNo,
+        'notes': notes,
       };
 
   static DeliveryChallan fromMap(Map<String, Object?> map) => DeliveryChallan(
@@ -802,6 +1446,10 @@ class DeliveryChallan {
         address: map['address'] as String?,
         transportDetails: map['transport_details'] as String?,
         status: map['status'] as String? ?? 'Pending',
+        invoiceId: map['invoice_id'] as int?,
+        invoiceNumber: map['invoice_number'] as String?,
+        vehicleNo: map['vehicle_no'] as String?,
+        notes: map['notes'] as String?,
       );
 }
 
@@ -1341,6 +1989,35 @@ class SyncRecord {
         'created_at': createdAt,
         'synced_at': syncedAt,
       };
+
+  SyncRecord copyWith({
+    int? id,
+    int? businessId,
+    String? entity,
+    int? entityId,
+    String? op,
+    String? payload,
+    String? idempotencyKey,
+    String? status,
+    int? attempts,
+    String? lastError,
+    String? createdAt,
+    String? syncedAt,
+  }) =>
+      SyncRecord(
+        id: id ?? this.id,
+        businessId: businessId ?? this.businessId,
+        entity: entity ?? this.entity,
+        entityId: entityId ?? this.entityId,
+        op: op ?? this.op,
+        payload: payload ?? this.payload,
+        idempotencyKey: idempotencyKey ?? this.idempotencyKey,
+        status: status ?? this.status,
+        attempts: attempts ?? this.attempts,
+        lastError: lastError ?? this.lastError,
+        createdAt: createdAt ?? this.createdAt,
+        syncedAt: syncedAt ?? this.syncedAt,
+      );
 }
 
 const List<String> paymentModes = [
@@ -1355,13 +2032,16 @@ const List<String> paymentModes = [
 
 const List<String> expenseCategories = [
   'Rent',
+  'Staff Salary',
+  'Maintenance',
+  'Custom',
   'Salary',
+  'Repairs',
   'Electricity',
   'Internet',
   'Transport',
   'Marketing',
   'Packaging',
-  'Repairs',
   'Office',
   'Bank charges',
   'Other',
@@ -1680,6 +2360,7 @@ enum TransactionType {
   purchaseOrder,
   deliveryChallan,
   saleReturn,
+  purchaseReturn,
 }
 
 class TransactionRecord {
@@ -1694,6 +2375,8 @@ class TransactionRecord {
     this.paymentMode,
     this.notes,
     this.refId,
+    this.paidAmount,
+    this.outstandingAmount,
   });
 
   final int id;
@@ -1702,13 +2385,18 @@ class TransactionRecord {
   final String? partyName;
   final String date;
   final int amount; // in paise
+  final int? paidAmount; // in paise
+  final int? outstandingAmount; // in paise
   final String status;
   final String? paymentMode;
   final String? notes;
   final int? refId;
 
   bool get isInflow =>
-      type == TransactionType.sale || type == TransactionType.paymentIn;
+      type == TransactionType.sale ||
+      type == TransactionType.paymentIn ||
+      type == TransactionType.salesOrder ||
+      type == TransactionType.purchaseReturn;
 
   String get typeLabel => switch (type) {
         TransactionType.sale => 'Sale',
@@ -1716,11 +2404,12 @@ class TransactionRecord {
         TransactionType.paymentIn => 'Payment In',
         TransactionType.paymentOut => 'Payment Out',
         TransactionType.expense => 'Expense',
-        TransactionType.quotation => 'Estimate',
+        TransactionType.quotation => 'Quotation',
         TransactionType.salesOrder => 'Sales Order',
         TransactionType.purchaseOrder => 'Purchase Order',
         TransactionType.deliveryChallan => 'Challan',
-        TransactionType.saleReturn => 'Sale Return',
+        TransactionType.saleReturn => 'Credit Note',
+        TransactionType.purchaseReturn => 'Debit Note',
       };
 }
 
@@ -1866,4 +2555,204 @@ class PayablesSummary {
   final int partyCount;
   final List<PartyPayable> items;
 }
+
+class BillProfitItemRecord {
+  const BillProfitItemRecord({
+    required this.name,
+    required this.quantity,
+    this.unit = 'pc',
+    required this.salePrice,
+    required this.costPrice,
+    required this.taxable,
+    required this.totalCost,
+    required this.profit,
+    required this.margin,
+  });
+
+  final String name;
+  final double quantity;
+  final String unit;
+  final int salePrice;
+  final int costPrice;
+  final int taxable;
+  final int totalCost;
+  final int profit;
+  final double margin;
+}
+
+class BillProfitRecord {
+  const BillProfitRecord({
+    required this.invoiceId,
+    required this.number,
+    required this.customerName,
+    this.customerId,
+    required this.date,
+    required this.total,
+    required this.taxable,
+    required this.cogs,
+    required this.profit,
+    required this.margin,
+    required this.items,
+  });
+
+  final int invoiceId;
+  final String number;
+  final String customerName;
+  final int? customerId;
+  final String date;
+  final int total;
+  final int taxable;
+  final int cogs;
+  final int profit;
+  final double margin;
+  final List<BillProfitItemRecord> items;
+
+  bool get isProfitable => profit >= 0;
+}
+
+class SalesSummaryReportData {
+  const SalesSummaryReportData({
+    required this.totalGrossSales,
+    required this.totalTaxable,
+    required this.totalTax,
+    required this.totalCgst,
+    required this.totalSgst,
+    required this.totalIgst,
+    required this.totalPaid,
+    required this.totalDue,
+    required this.invoiceCount,
+    required this.paymentModes,
+    required this.invoices,
+  });
+
+  final int totalGrossSales;
+  final int totalTaxable;
+  final int totalTax;
+  final int totalCgst;
+  final int totalSgst;
+  final int totalIgst;
+  final int totalPaid;
+  final int totalDue;
+  final int invoiceCount;
+  final Map<String, int> paymentModes;
+  final List<Invoice> invoices;
+}
+
+class StaffMember {
+  StaffMember({
+    this.id,
+    required this.businessId,
+    required this.name,
+    required this.phone,
+    this.email,
+    required this.role,
+    this.pin,
+    this.isActive = true,
+    String? createdAt,
+  }) : createdAt = createdAt ?? DateTime.now().toIso8601String();
+
+  final int? id;
+  final int businessId;
+  String name;
+  String phone;
+  String? email;
+  UserRole role;
+  String? pin;
+  bool isActive;
+  String createdAt;
+
+  Map<String, Object?> toMap() => {
+        'id': id,
+        'business_id': businessId,
+        'name': name,
+        'phone': phone,
+        'email': email,
+        'role': role.name,
+        'pin': pin,
+        'is_active': isActive ? 1 : 0,
+        'created_at': createdAt,
+      };
+
+  static StaffMember fromMap(Map<String, Object?> map) => StaffMember(
+        id: map['id'] as int?,
+        businessId: (map['business_id'] as num?)?.toInt() ?? 0,
+        name: map['name'] as String? ?? '',
+        phone: map['phone'] as String? ?? '',
+        email: map['email'] as String?,
+        role: UserRole.fromString(map['role'] as String?),
+        pin: map['pin'] as String?,
+        isActive: (map['is_active'] as int? ?? 1) == 1,
+        createdAt: map['created_at'] as String? ?? '',
+      );
+
+  StaffMember copyWith({
+    int? id,
+    int? businessId,
+    String? name,
+    String? phone,
+    String? email,
+    UserRole? role,
+    String? pin,
+    bool? isActive,
+    String? createdAt,
+  }) =>
+      StaffMember(
+        id: id ?? this.id,
+        businessId: businessId ?? this.businessId,
+        name: name ?? this.name,
+        phone: phone ?? this.phone,
+        email: email ?? this.email,
+        role: role ?? this.role,
+        pin: pin ?? this.pin,
+        isActive: isActive ?? this.isActive,
+        createdAt: createdAt ?? this.createdAt,
+      );
+}
+
+class CashflowEntry {
+  const CashflowEntry({
+    required this.id,
+    required this.date,
+    required this.partyName,
+    required this.transactionType,
+    required this.amount,
+    required this.isMoneyIn,
+    required this.account,
+    this.accountDisplayName,
+    this.note,
+    this.refType,
+    this.refId,
+  });
+
+  final int id;
+  final String date;
+  final String partyName;
+  final String transactionType;
+  final int amount; // in paise
+  final bool isMoneyIn; // true if debit (money in), false if credit (money out)
+  final String account;
+  final String? accountDisplayName;
+  final String? note;
+  final String? refType;
+  final int? refId;
+}
+
+class CashflowReportData {
+  const CashflowReportData({
+    required this.openingCash,
+    required this.moneyIn,
+    required this.moneyOut,
+    required this.closingCash,
+    required this.moneyInList,
+    required this.moneyOutList,
+  });
+
+  final int openingCash;
+  final int moneyIn;
+  final int moneyOut;
+  final int closingCash;
+  final List<CashflowEntry> moneyInList;
+  final List<CashflowEntry> moneyOutList;
+}
+
 

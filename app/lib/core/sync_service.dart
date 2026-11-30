@@ -12,12 +12,18 @@ class SyncService {
     return await _client.ping();
   }
 
-  Future<void> push(SyncRecord record) async {
+  String _normalizeOp(String raw) {
+    if (raw == 'update' || raw.isEmpty) return 'upsert';
+    return raw;
+  }
+
+  Future<void> push(SyncRecord record, {String? cloudBusinessId}) async {
+    final businessId = cloudBusinessId ?? record.businessId?.toString() ?? '1';
     final response = await _client.post('/api/v1/sync/push', {
-      'businessId': record.businessId.toString(),
+      'businessId': businessId,
       'entity': record.entity,
       'entityId': record.entityId.toString(),
-      'op': record.op.isEmpty ? 'upsert' : record.op,
+      'op': _normalizeOp(record.op),
       'payload': record.payload,
       'idempotencyKey': record.idempotencyKey,
     });
@@ -33,7 +39,40 @@ class SyncService {
     }
   }
 
-  Future<Map<String, dynamic>> pull(int businessId, {String? since, int limit = 100}) async {
+  Future<void> pushBatch(List<SyncRecord> records, {String? cloudBusinessId}) async {
+    if (records.isEmpty) return;
+    if (records.length == 1) {
+      await push(records.first, cloudBusinessId: cloudBusinessId);
+      return;
+    }
+
+    final payload = {
+      'items': records
+          .map((r) => {
+                'businessId': cloudBusinessId ?? r.businessId?.toString() ?? '1',
+                'entity': r.entity,
+                'entityId': r.entityId.toString(),
+                'op': _normalizeOp(r.op),
+                'payload': r.payload,
+                'idempotencyKey': r.idempotencyKey,
+              })
+          .toList(),
+    };
+
+    final response = await _client.post('/api/v1/sync/push', payload);
+    if (response.statusCode >= 400) {
+      try {
+        final body = jsonDecode(response.body);
+        throw Exception(body['error'] ?? 'Batch sync push failed with status ${response.statusCode}');
+      } catch (e) {
+        if (e is Exception) rethrow;
+        throw Exception('Batch sync push failed with status ${response.statusCode}');
+      }
+    }
+  }
+
+
+  Future<Map<String, dynamic>> pull(dynamic businessId, {String? since, int limit = 100}) async {
     final query = since != null && since.isNotEmpty ? '?since=$since&limit=$limit' : '?limit=$limit';
     final response = await _client.get(
       '/api/v1/sync/pull$query',

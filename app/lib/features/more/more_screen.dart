@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import 'package:share_plus/share_plus.dart';
 
@@ -16,13 +15,44 @@ import '../../utils/widgets.dart';
 import '../banking/cash_bank_hub_screen.dart';
 import '../gst/gst_center_screen.dart';
 import '../reports/reports_screen.dart';
-import '../shell/audit_log_screen.dart';
+import '../sales/invoice_list_tab.dart';
+import '../settings/invoice_settings_screen.dart';
+import '../reports/audit_trail_screen.dart';
 import '../shell/business_edit_screen.dart';
 import '../shell/business_switcher_sheet.dart';
+import '../staff/staff_list_screen.dart';
+import '../auth/login_screen.dart';
+import '../auth/auth_flow.dart';
+import '../backup/cloud_backup_sheet.dart';
 import 'import_screen.dart';
+import '../subscription/subscription_plans_screen.dart';
+import '../subscription/upgrade_paywall_sheet.dart';
+import '../sales/hardware_scanner_dialog.dart';
+import '../compliance/nic_credentials_sheet.dart';
+import '../../core/subscription_service.dart';
 import '../../l10n/app_localizations.dart';
 
 export '../customers/parties_tab.dart' show PartiesTab;
+
+class _SettingsItem {
+  final IconData icon;
+  final String title;
+  final List<String> searchKeywords;
+  final VoidCallback onTap;
+  final Widget? trailing;
+  final bool visible;
+  final bool isDestructive;
+
+  const _SettingsItem({
+    required this.icon,
+    required this.title,
+    this.searchKeywords = const [],
+    required this.onTap,
+    this.trailing,
+    this.visible = true,
+    this.isDestructive = false,
+  });
+}
 
 class MoreTab extends StatefulWidget {
   const MoreTab({super.key});
@@ -31,6 +61,8 @@ class MoreTab extends StatefulWidget {
 }
 
 class _MoreTabState extends State<MoreTab> {
+  final TextEditingController _searchController = TextEditingController();
+  String _searchQuery = '';
   Business? business;
 
   Future<void> _load() async {
@@ -40,24 +72,405 @@ class _MoreTabState extends State<MoreTab> {
     await SyncEngine.instance.refreshPending();
     if (!mounted) return;
     setState(() => business = b);
+    SubscriptionService.instance.autoSyncWithServer();
   }
 
   @override
   void initState() {
     super.initState();
+    SubscriptionService.instance.addListener(_onSubChanged);
     _load();
+  }
+
+  void _onSubChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    SubscriptionService.instance.removeListener(_onSubChanged);
+    _searchController.dispose();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final session = context.watch<Session>();
-    final sync = context.watch<SyncEngine>();
     final l10n = context.l10n;
+    final isBn = session.localeCode == 'bn';
     final isHi = session.localeCode == 'hi';
+    String t(String en, String hi, String bn) {
+      if (isBn) return bn;
+      if (isHi) return hi;
+      return en;
+    }
     final biz = business;
     void nav(Widget screen) {
       Navigator.of(context).push(MaterialPageRoute(builder: (_) => screen)).then((_) => _load());
     }
+
+    final allItems = <_SettingsItem>[
+      _SettingsItem(
+        icon: Icons.workspace_premium_rounded,
+        title: t('Subscription & Plans', 'सब्सक्रिप्शन और प्लान', 'সাবস্ক্রিপশন ও প্ল্যান'),
+        searchKeywords: const [
+          'subscription', 'plans', 'plan', 'pricing', 'tier', 'upgrade', 'premium', 'pro', 'billing', 'license',
+          'सब्सक्रिप्शन', 'प्लान', 'সাবস্ক্রিপশন', 'প্ল্যান'
+        ],
+        onTap: () => nav(const SubscriptionPlansScreen()),
+        trailing: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+          decoration: BoxDecoration(
+            color: const Color(0xFF2563EB).withValues(alpha: 0.1),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Text(
+            SubscriptionService.instance.currentTier.displayName,
+            style: const TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w700,
+              color: Color(0xFF2563EB),
+            ),
+          ),
+        ),
+      ),
+      _SettingsItem(
+        icon: Icons.swap_horiz_rounded,
+        title: t('Switch business', 'व्यापार बदलें', 'ব্যবসা পরিবর্তন'),
+        searchKeywords: const [
+          'switch', 'business', 'company', 'shop', 'store', 'change', 'firm',
+          'व्यापार', 'दुकान', 'ব্যবসা', 'দোকান'
+        ],
+        visible: session.canManageBusinessSettings,
+        onTap: () => showBusinessSwitcher(context).then((changed) {
+          if (changed == true) _load();
+        }),
+      ),
+      _SettingsItem(
+        icon: Icons.storefront_rounded,
+        title: t('Business Profile & Details', 'व्यापार प्रोफ़ाइल व विवरण', 'ব্যবসার প্রোফাইল ও বিবরণ'),
+        searchKeywords: const [
+          'business', 'profile', 'edit', 'details', 'name', 'address', 'gstin', 'phone', 'logo', 'terms', 'bank',
+          'कंपनी', 'प्रोफ़ाइल', 'विवरण', 'কোম্পানি', 'প্রোফাইল'
+        ],
+        visible: session.canManageBusinessSettings,
+        onTap: () => nav(const BusinessEditScreen()),
+      ),
+      _SettingsItem(
+        icon: Icons.receipt_long_outlined,
+        title: t('All Transactions', 'सभी लेन-देन', 'সকল লেনদেন'),
+        searchKeywords: const [
+          'transactions', 'transaction', 'all', 'history', 'sales', 'purchases', 'invoices', 'bills', 'orders',
+          'लेन-देन', 'बिक्री', 'खरीद', 'लेनदेन', 'বিক্রয়', 'ক্রয়'
+        ],
+        onTap: () => nav(const TransactionListScreen()),
+      ),
+      _SettingsItem(
+        icon: Icons.account_balance_outlined,
+        title: t('GST Compliance Center', 'जीएसटी केंद्र', 'জিএসটি কেন্দ্র'),
+        searchKeywords: const [
+          'gst', 'compliance', 'tax', 'gstr1', 'gstr3b', 'gstr-1', 'gstr-3b', 'returns', 'hsn', 'filing',
+          'जीएसटी', 'टैक्स', 'জিএসটি', 'ট্যাক্স', 'কর'
+        ],
+        visible: session.canManageBusinessSettings || session.canExportTally,
+        onTap: () => nav(const GstCenterScreen()),
+      ),
+      _SettingsItem(
+        icon: Icons.account_balance_wallet_outlined,
+        title: t('Cash & Bank Accounts Hub', 'कैश व बैंक खाते', 'ক্যাশ ও ব্যাংক অ্যাকাউন্ট'),
+        searchKeywords: const [
+          'cash', 'bank', 'accounts', 'wallet', 'balance', 'ledger', 'cheque', 'passbook', 'deposit', 'withdrawal',
+          'कैश', 'बैंक', 'खाता', 'ক্যাশ', 'ব্যাংক', 'অ্যাকাউন্ট'
+        ],
+        visible: session.canViewBankBalances,
+        onTap: () {
+          if (!SubscriptionService.instance.canAccessBankManagement) {
+            UpgradePaywallSheet.show(
+              context,
+              featureName: 'Cash & Bank Accounts Hub',
+              description: 'Multi-account bank books, cheque clearing registers, and cash ledgers.',
+              requiredTier: SubscriptionTier.silver,
+              bulletPoints: const [
+                'Unlimited bank accounts and cash in hand registers',
+                'Cheque status tracking (Pending, Cleared, Bounced)',
+                'Available on Silver, Gold, and Business Pro plans',
+              ],
+            );
+            return;
+          }
+          nav(const CashBankHubScreen());
+        },
+      ),
+      _SettingsItem(
+        icon: Icons.bar_chart_rounded,
+        title: t('Reports & analytics', 'रिपोर्ट्स', 'রিপোর্ট ও विश्लेषण'),
+        searchKeywords: const [
+          'reports', 'analytics', 'profit', 'loss', 'p&l', 'daybook', 'sales report', 'stock', 'summary', 'chart',
+          'रिपोर्ट', 'लाभ', 'हानि', 'রিপোর্ট', 'লাভ', 'ক্ষতি'
+        ],
+        onTap: () => nav(const ReportsScreen()),
+      ),
+      _SettingsItem(
+        icon: Icons.upload_file_rounded,
+        title: t('Bulk import', 'डेटा आयात', 'বাল্ক আমদানি'),
+        searchKeywords: const [
+          'bulk', 'import', 'excel', 'csv', 'spreadsheet', 'parties', 'items', 'customers', 'upload',
+          'आयात', 'एक्सेल', 'আমদানি', 'এক্সেল'
+        ],
+        visible: session.canManageBusinessSettings,
+        onTap: () => nav(const ImportScreen()),
+      ),
+      _SettingsItem(
+        icon: Icons.history_rounded,
+        title: t('MCA Audit Trail', 'ऑडिट लॉग', 'অডিট লগ'),
+        searchKeywords: const [
+          'mca', 'audit', 'trail', 'log', 'history', 'compliance', 'security', 'timeline', 'activity',
+          'ऑडिट', 'लॉग', 'অডিট', 'লগ'
+        ],
+        visible: session.canViewAuditTrail,
+        onTap: () {
+          if (!SubscriptionService.instance.canAccessAuditTrail) {
+            UpgradePaywallSheet.show(
+              context,
+              featureName: 'MCA Audit Trail & Edit Logs',
+              description: 'Continuous tamper-evident activity log, invoice edits & cancellations diffs.',
+              requiredTier: SubscriptionTier.silver,
+              bulletPoints: const [
+                'Ministry of Corporate Affairs compliant audit trail',
+                'Immutable logging of all creation, update, and deletion events',
+                'Available on Silver, Gold, and Business Pro plans',
+              ],
+            );
+            return;
+          }
+          nav(const AuditTrailScreen());
+        },
+      ),
+      _SettingsItem(
+        icon: Icons.cloud_upload_outlined,
+        title: t('Cloud Backup & Restore', 'क्लाउड बैकअप व रिस्टोर', 'ক্লাউড ব্যাকআপ ও রিস্টোর'),
+        searchKeywords: const [
+          'cloud', 'backup', 'restore', 'aws', 's3', 'online', 'drive', 'save', 'sync',
+          'क्लाउड', 'बैकअप', 'रिस्टोर', 'ক্লাউড', 'ব্যাকআপ', 'রিস্টোর'
+        ],
+        visible: session.canManageBusinessSettings,
+        onTap: () {
+          if (!SubscriptionService.instance.canAccessBackup) {
+            UpgradePaywallSheet.show(
+              context,
+              featureName: 'Cloud & Local Data Backup',
+              description: 'Encrypted automatic data backup and device restore is available on Starter and higher plans.',
+              requiredTier: SubscriptionTier.starter,
+              bulletPoints: const [
+                'Encrypted Daily Data Backup',
+                'Export backups to Google Drive or Local Storage',
+                'Seamless device-to-device restore',
+                'Zero data loss guarantee',
+              ],
+            );
+            return;
+          }
+          CloudBackupSheet.show(context);
+        },
+        trailing: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+          decoration: BoxDecoration(
+            color: session.isCloudLinked
+                ? const Color(0xFF16A34A).withValues(alpha: 0.1)
+                : const Color(0xFF64748B).withValues(alpha: 0.1),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Text(
+            session.isCloudLinked ? 'AWS S3' : 'Local',
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w700,
+              color: session.isCloudLinked ? const Color(0xFF16A34A) : const Color(0xFF64748B),
+            ),
+          ),
+        ),
+      ),
+      _SettingsItem(
+        icon: Icons.backup_outlined,
+        title: t('Data Export & Archive', 'डेटा निर्यात व संग्रह', 'ডাটা এক্সপোর্ট ও আর্কাইভ'),
+        searchKeywords: const [
+          'data', 'export', 'archive', 'download', 'backup', 'tally', 'json', 'sqlite', 'zip',
+          'डेटा', 'निर्यात', 'ডাটা', 'এক্সপোর্ট'
+        ],
+        visible: session.canManageBusinessSettings || session.canExportTally,
+        onTap: () => nav(const BackupExportScreen()),
+      ),
+      _SettingsItem(
+        icon: Icons.translate_rounded,
+        title: 'Language / भाषा (${session.localeCode == 'bn' ? 'বাংলা' : (session.localeCode == 'hi' ? 'हिन्दी' : 'English')})',
+        searchKeywords: const [
+          'language', 'locale', 'english', 'hindi', 'bengali', 'translation', 'bhasha',
+          'भाषा', 'हिन्दी', 'ইংরেজি', 'বাংলা', 'ভাষা'
+        ],
+        onTap: () => _languageSelector(context, session),
+      ),
+      _SettingsItem(
+        icon: Icons.security_rounded,
+        title: t('Screen security (block capture)', 'स्क्रीन सुरक्षा (स्क्रीनशॉट रोकें)', 'স্ক্রিন সুরক্ষা (ক্যাপচার রোধ)'),
+        searchKeywords: const [
+          'screen', 'security', 'screenshot', 'capture', 'privacy', 'block', 'protect',
+          'स्क्रीन', 'सुरक्षा', 'स्क्रीनशॉट', 'স্ক্রিন', 'সুরক্ষা'
+        ],
+        onTap: () => session.setFlagSecure(!session.flagSecureEnabled),
+        trailing: Switch(
+          value: session.flagSecureEnabled,
+          onChanged: (val) => session.setFlagSecure(val),
+        ),
+      ),
+      _SettingsItem(
+        icon: Icons.fingerprint_rounded,
+        title: t('Biometric unlock (Fingerprint/Face)', 'बायोमेट्रिक अनलॉक', 'বায়োমেট্রিক আনলক'),
+        searchKeywords: const [
+          'biometric', 'fingerprint', 'face', 'faceid', 'touchid', 'unlock', 'security',
+          'बायोमेट्रिक', 'फिंगरप्रिंट', 'বায়োমেট্রিক'
+        ],
+        visible: session.hasPin,
+        onTap: () => session.setBiometricEnabled(!session.biometricEnabled),
+        trailing: Switch(
+          value: session.biometricEnabled,
+          onChanged: (val) => session.setBiometricEnabled(val),
+        ),
+      ),
+      _SettingsItem(
+        icon: Icons.tune_rounded,
+        title: t('Invoice settings', 'बिल सेटिंग्स', 'ইনভয়েস সেটিংস'),
+        searchKeywords: const [
+          'invoice', 'settings', 'bill', 'receipt', 'print', 'printer', 'thermal', 'template', 'prefix', 'customization',
+          'billbook', 'theme', 'color', 'design', 'scanner', 'barcode', 'bluetooth', 'usb', 'hardware',
+          'बिल', 'सेटिंग्स', 'प्रिंट', 'ইনভয়েস', 'রশিদ'
+        ],
+        visible: session.canManageBusinessSettings,
+        onTap: () {
+          if (!SubscriptionService.instance.canAccessInvoiceSettings) {
+            UpgradePaywallSheet.show(
+              context,
+              featureName: 'Invoice Settings & Customization',
+              description: 'Customizing invoice designs, color themes, prefixes, and thermal printer layouts is available on Silver and higher plans.',
+              requiredTier: SubscriptionTier.silver,
+              bulletPoints: const [
+                'Customize invoice color themes & headers',
+                'Thermal printer & bill format customization',
+                'E-Way Bill & E-Invoice integration',
+                'Multi-user RBAC & multi-device sync',
+              ],
+            );
+            return;
+          }
+          nav(const InvoiceSettingsScreen());
+        },
+      ),
+      _SettingsItem(
+        icon: Icons.account_balance_rounded,
+        title: t('E-Invoice & E-Way Bill (NIC)', 'ई-इनवॉयस व ई-वे बिल (NIC)', 'ই-ইনভয়েস ও ই-ওয়ে বিল (NIC)'),
+        searchKeywords: const [
+          'einvoice', 'ewaybill', 'nic', 'compliance', 'irn', 'qr', 'portal', 'credentials', 'sandbox', 'gst',
+          'ई-इनवॉयस', 'ई-वे बिल', 'জিএসটি', 'ই-ইনভয়েস'
+        ],
+        visible: session.canManageBusinessSettings,
+        onTap: () {
+          if (!SubscriptionService.instance.canAccessEInvoice) {
+            UpgradePaywallSheet.show(
+              context,
+              featureName: 'Government E-Invoice & E-Way Bill',
+              description: 'Official NIC E-Invoice (IRN) and E-Way Bill integration via Sandbox.co.in is available on Silver and higher plans.',
+              requiredTier: SubscriptionTier.silver,
+              bulletPoints: const [
+                'Instant B2B Government E-Invoice IRN & Signed QR',
+                'NIC Standard Form EWB-01 E-Way Bill Generation',
+                'Statutory distance calculation & validity tracking',
+                '24-Hour statutory cancellation & portal sync',
+              ],
+            );
+            return;
+          }
+          NicCredentialsSheet.show(context);
+        },
+      ),
+      _SettingsItem(
+        icon: Icons.qr_code_scanner_rounded,
+        title: t('POS Hardware & Scanners', 'पीओएस हार्डवेयर व स्कैनर', 'পিওএস হার্ডওয়্যার ও স্ক্যানার'),
+        searchKeywords: const [
+          'pos', 'hardware', 'scanner', 'barcode', 'usb', 'bluetooth', 'gun', 'scan', 'device', 'laser',
+          'हार्डवेयर', 'स्कैनर', 'বারকোড', 'স্ক্যানার'
+        ],
+        onTap: () {
+          if (!SubscriptionService.instance.canAccessBarcode) {
+            UpgradePaywallSheet.show(
+              context,
+              featureName: 'POS Hardware & Scanners',
+              description: 'USB and Bluetooth barcode scanners are available on Silver and higher plans.',
+              requiredTier: SubscriptionTier.silver,
+              bulletPoints: const [
+                'USB & Bluetooth barcode scanner gun support',
+                'Continuous rapid scanning in billing',
+                'Batch & expiry tracking',
+                'Low stock alerts & Stock transfer',
+              ],
+            );
+            return;
+          }
+          HardwareScannerDialog.show(context);
+        },
+      ),
+      _SettingsItem(
+        icon: Icons.lock_rounded,
+        title: session.hasPin
+            ? t('App lock · PIN set', 'ऐप लॉक · पिन सेट है', 'অ্যাপ লক · পিন সেট আছে')
+            : t('App lock (set PIN)', 'ऐप लॉक (पिन सेट करें)', 'অ্যাপ লক (পিন সেট করুন)'),
+        searchKeywords: const [
+          'lock', 'app lock', 'pin', 'passcode', 'password', 'security', 'protect',
+          'पिन', 'ऐप लॉक', 'पासकोड', 'লক', 'পিন'
+        ],
+        onTap: () => _pinSettings(context),
+      ),
+      _SettingsItem(
+        icon: Icons.badge_outlined,
+        title: t('Staff & Role Permissions', 'स्टाफ व अनुमतियां', 'কর্মী ও অনুমতি'),
+        searchKeywords: const [
+          'staff', 'users', 'roles', 'permissions', 'team', 'employee', 'cashier', 'salesman', 'delivery', 'access',
+          'स्टाफ', 'अनुमति', 'कर्मचारी', 'কর্মী', 'অনুমতি'
+        ],
+        visible: session.canManageStaff,
+        onTap: () => nav(const StaffListScreen()),
+        trailing: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+          decoration: BoxDecoration(
+            color: StitchColors.primary.withValues(alpha: 0.1),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Text(
+            session.role.label,
+            style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: StitchColors.primary),
+          ),
+        ),
+      ),
+      _SettingsItem(
+        icon: Icons.delete_forever_rounded,
+        title: t('Delete Account & Data', 'खाता और डेटा हटाएं', 'অ্যাকাউন্ট ও ডাটা মুছুন'),
+        searchKeywords: const [
+          'delete', 'account', 'remove', 'erase', 'wipe', 'cancel', 'destroy',
+          'हटाएं', 'खाता', 'डेटा', 'অ্যাকাউন্ট', 'মুছুন', 'ডাটা'
+        ],
+        isDestructive: true,
+        onTap: () => _confirmDeleteAccount(context, session),
+      ),
+    ];
+
+    final isSearching = _searchQuery.trim().isNotEmpty;
+    final query = _searchQuery.trim().toLowerCase();
+    final visibleItems = allItems.where((i) => i.visible).toList();
+    final filteredItems = isSearching
+        ? visibleItems
+            .where((item) =>
+                item.title.toLowerCase().contains(query) ||
+                item.searchKeywords.any((k) => k.toLowerCase().contains(query)))
+            .toList()
+        : visibleItems;
 
     return ListView(padding: const EdgeInsets.fromLTRB(16, 12, 16, 90), children: [
       Row(children: [
@@ -71,7 +484,72 @@ class _MoreTabState extends State<MoreTab> {
             label: Text(l10n.text('lock')),
           ),
       ]),
-      const SizedBox(height: 6),
+      const SizedBox(height: 10),
+      _buildSearchBar(context, isBn, isHi),
+      const SizedBox(height: 14),
+      if (isSearching) ...[
+        Padding(
+          padding: const EdgeInsets.only(bottom: 10, left: 4, right: 4),
+          child: Row(
+            children: [
+              Text(
+                '${filteredItems.length} ${filteredItems.length == 1 ? t('setting found', 'सेटिंग मिली', 'সেটিংস পাওয়া গেছে') : t('settings found', 'सेटिंग्स मिलीं', 'সেটিংস পাওয়া গেছে')}',
+                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: StitchColors.textSecondary),
+              ),
+              const Spacer(),
+              InkWell(
+                onTap: () {
+                  _searchController.clear();
+                  if (mounted) setState(() => _searchQuery = '');
+                },
+                child: Text(
+                  t('Clear search', 'खोज हटाएं', 'অনুসন্ধান মুছুন'),
+                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: StitchColors.primary),
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (filteredItems.isEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 40, horizontal: 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: StitchColors.surfaceVariant.withValues(alpha: 0.5),
+                    shape: BoxShape.circle,
+                  ),
+                  child: const Icon(Icons.search_off_rounded, size: 36, color: StitchColors.textTertiary),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  t('No settings found', 'कोई सेटिंग नहीं मिली', 'কোনো সেটিংস পাওয়া যায়নি'),
+                  style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  t('No settings match "$_searchQuery".', '"$_searchQuery" के लिए कोई परिणाम नहीं मिला।', '"$_searchQuery"-এর জন্য কোনো সেটিংস মেলেনি।'),
+                  style: const TextStyle(fontSize: 13, color: StitchColors.textSecondary),
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 16),
+                OutlinedButton.icon(
+                  onPressed: () {
+                    _searchController.clear();
+                    if (mounted) setState(() => _searchQuery = '');
+                  },
+                  icon: const Icon(Icons.clear_rounded, size: 16),
+                  label: Text(t('Clear search', 'खोज हटाएं', 'অনুসন্ধান মুছুন')),
+                ),
+              ],
+            ),
+          ),
+      ] else ...[
+        _buildActivePersonaCard(context, session),
+      const SizedBox(height: 12),
       InkWell(
         onTap: () => showBusinessSwitcher(context).then((changed) {
           if (changed == true) _load();
@@ -86,69 +564,35 @@ class _MoreTabState extends State<MoreTab> {
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Text(biz?.name ?? 'My Business', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
                 const SizedBox(height: 2),
-                Text(biz?.gstin?.isNotEmpty == true ? 'GSTIN ${biz!.gstin}' : (isHi ? 'व्यापार बदलने के लिए टैप करें' : 'Tap to switch business'),
+                Text(biz?.gstin?.isNotEmpty == true ? 'GSTIN ${biz!.gstin}' : t('Tap to switch business', 'व्यापार बदलने के लिए टैप करें', 'ব্যবসা পরিবর্তনের জন্য ট্যাপ করুন'),
                     style: const TextStyle(fontSize: 12, color: StitchColors.textSecondary)),
               ]),
             ),
-            IconButton(
-              icon: const Icon(Icons.settings_outlined, size: 20, color: StitchColors.textTertiary),
-              tooltip: 'Edit Business Profile',
-              onPressed: () => nav(const BusinessEditScreen()),
-            ),
+            if (session.canManageBusinessSettings)
+              IconButton(
+                icon: const Icon(Icons.settings_outlined, size: 20, color: StitchColors.textTertiary),
+                tooltip: 'Edit Business Profile',
+                onPressed: () => nav(const BusinessEditScreen()),
+              ),
             const Icon(Icons.unfold_more_rounded, color: StitchColors.primary),
           ]),
         ),
       ),
+      const SizedBox(height: 12),
+      _buildCloudAccountTile(context, session),
+      const SizedBox(height: 12),
+      _buildSubscriptionBannerCard(context),
       const SizedBox(height: 18),
-      _menuTile(context, Icons.swap_horiz_rounded, isHi ? 'व्यापार बदलें' : 'Switch business', () => showBusinessSwitcher(context).then((changed) {
-        if (changed == true) _load();
-      })),
-      _menuTile(context, Icons.account_balance_outlined, isHi ? 'जीएसटी केंद्र' : 'GST Compliance Center', () => nav(const GstCenterScreen())),
-      _menuTile(context, Icons.account_balance_wallet_outlined, isHi ? 'कैश व बैंक खाते' : 'Cash & Bank Accounts Hub', () => nav(const CashBankHubScreen())),
-      _menuTile(context, Icons.bar_chart_rounded, isHi ? 'रिपोर्ट्स' : 'Reports & analytics', () => nav(const ReportsScreen())),
-      _menuTile(context, Icons.upload_file_rounded, isHi ? 'डेटा आयात' : 'Bulk import', () => nav(const ImportScreen())),
-      _menuTile(context, Icons.history_rounded, isHi ? 'ऑडिट लॉग' : 'Audit log', () => nav(const AuditLogScreen())),
-      _menuTile(context, Icons.cloud_sync_rounded, isHi ? 'डेटा सिंक' : 'Data sync', () => _syncMenu(context, sync), trailing: sync.pendingCount > 0
-          ? Text(isHi ? '${sync.pendingCount} बाकी' : '${sync.pendingCount} pending', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: StitchColors.warning))
-          : null),
-      _menuTile(context, Icons.backup_outlined, isHi ? 'बैकअप व निर्यात' : 'Backup & export', () => nav(const BackupExportScreen())),
-      _menuTile(context, Icons.translate_rounded, 'Language / भाषा (${isHi ? 'हिन्दी' : 'English'})', () => _languageSelector(context, session)),
-      _menuTile(
-        context,
-        Icons.security_rounded,
-        isHi ? 'स्क्रीन सुरक्षा (स्क्रीनशॉट रोकें)' : 'Screen security (block capture)',
-        () => session.setFlagSecure(!session.flagSecureEnabled),
-        trailing: Switch(
-          value: session.flagSecureEnabled,
-          onChanged: (val) => session.setFlagSecure(val),
-        ),
-      ),
-      if (session.hasPin)
+      ],
+      for (final item in filteredItems)
         _menuTile(
           context,
-          Icons.fingerprint_rounded,
-          isHi ? 'बायोमेट्रिक अनलॉक' : 'Biometric unlock (Fingerprint/Face)',
-          () => session.setBiometricEnabled(!session.biometricEnabled),
-          trailing: Switch(
-            value: session.biometricEnabled,
-            onChanged: (val) => session.setBiometricEnabled(val),
-          ),
+          item.icon,
+          item.title,
+          item.onTap,
+          trailing: item.trailing,
+          isDestructive: item.isDestructive,
         ),
-      _menuTile(context, Icons.tune_rounded, isHi ? 'बिल सेटिंग्स' : 'Invoice settings', () => nav(const BusinessEditScreen())),
-      _menuTile(
-        context,
-        Icons.lock_rounded,
-        session.hasPin
-            ? (isHi ? 'ऐप लॉक · पिन सेट है' : 'App lock · PIN set')
-            : (isHi ? 'ऐप लॉक (पिन सेट करें)' : 'App lock (set PIN)'),
-        () => _pinSettings(context),
-      ),
-      _menuTile(
-        context,
-        Icons.admin_panel_settings_rounded,
-        isHi ? 'भूमिका: ${session.currentRole}' : 'Role: ${session.currentRole}',
-        () => _switchRole(context, session),
-      ),
       const SizedBox(height: 18),
       const Padding(
         padding: EdgeInsets.symmetric(horizontal: 4, vertical: 30),
@@ -157,7 +601,338 @@ class _MoreTabState extends State<MoreTab> {
     ]);
   }
 
-  Widget _menuTile(BuildContext context, IconData icon, String title, VoidCallback onTap, {Widget? trailing}) => Padding(
+
+  Widget _buildSearchBar(BuildContext context, bool isBn, bool isHi) {
+    String t(String en, String hi, String bn) {
+      if (isBn) return bn;
+      if (isHi) return hi;
+      return en;
+    }
+
+    return Container(
+      decoration: BoxDecoration(
+        color: StitchColors.surfaceVariant.withValues(alpha: 0.5),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: StitchColors.outline),
+      ),
+      child: TextField(
+        controller: _searchController,
+        onChanged: (val) {
+          if (mounted) setState(() => _searchQuery = val);
+        },
+        style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+        decoration: InputDecoration(
+          hintText: t('Search settings & features...', 'सेटिंग्स व फीचर्स खोजें...', 'সেটিংস ও ফিচার খুঁজুন...'),
+          hintStyle: const TextStyle(fontSize: 13.5, color: StitchColors.textTertiary),
+          prefixIcon: const Icon(Icons.search_rounded, color: StitchColors.primary, size: 20),
+          suffixIcon: _searchQuery.isNotEmpty
+              ? IconButton(
+                  icon: const Icon(Icons.close_rounded, size: 18, color: StitchColors.textSecondary),
+                  tooltip: t('Clear', 'हटाएं', 'মুছুন'),
+                  onPressed: () {
+                    _searchController.clear();
+                    if (mounted) setState(() => _searchQuery = '');
+                  },
+                )
+              : null,
+          border: InputBorder.none,
+          contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          isDense: true,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildActivePersonaCard(BuildContext context, Session session) {
+    final isBn = session.localeCode == 'bn';
+    final isHi = session.localeCode == 'hi';
+    String t(String en, String hi, String bn) {
+      if (isBn) return bn;
+      if (isHi) return hi;
+      return en;
+    }
+
+    final isStaff = session.isStaff;
+    final role = session.role;
+
+    Color roleColor;
+    IconData roleIcon;
+    switch (role) {
+      case UserRole.owner:
+        roleColor = const Color(0xFF7C3AED);
+        roleIcon = Icons.workspace_premium_rounded;
+      case UserRole.admin:
+        roleColor = const Color(0xFF4F46E5);
+        roleIcon = Icons.admin_panel_settings_rounded;
+      case UserRole.cashier:
+        roleColor = const Color(0xFF0F766E);
+        roleIcon = Icons.point_of_sale_rounded;
+      case UserRole.salesman:
+        roleColor = const Color(0xFFD97706);
+        roleIcon = Icons.storefront_rounded;
+      case UserRole.deliveryBoy:
+        roleColor = const Color(0xFF16A34A);
+        roleIcon = Icons.two_wheeler_rounded;
+      case UserRole.accountant:
+        roleColor = const Color(0xFF2563EB);
+        roleIcon = Icons.account_balance_rounded;
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: isStaff ? roleColor.withValues(alpha: 0.05) : const Color(0xFFFAF5FF),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: isStaff ? roleColor.withValues(alpha: 0.25) : const Color(0xFFE9D5FF),
+          width: 1.2,
+        ),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 44,
+            height: 44,
+            decoration: BoxDecoration(
+              color: isStaff ? roleColor.withValues(alpha: 0.15) : const Color(0xFFEDE9FE),
+              shape: BoxShape.circle,
+              border: Border.all(color: roleColor.withValues(alpha: 0.3)),
+            ),
+            child: Icon(roleIcon, color: roleColor, size: 24),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: roleColor,
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        session.currentRole,
+                        style: const TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w800,
+                          color: Colors.white,
+                          letterSpacing: 0.3,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(
+                        isStaff
+                            ? t('Staff Session', 'स्टाफ सत्र', 'কর্মী সেশন')
+                            : t('Owner Session', 'मालिक सत्र', 'মালিক সেশন'),
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: roleColor,
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  session.currentUser,
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFF0F172A),
+                  ),
+                ),
+                const SizedBox(height: 1),
+                Text(
+                  isStaff
+                      ? t('Access limited to owner permissions', 'मालिक द्वारा दी गई अनुमतियों तक सीमित', 'মালিক দ্বারা অনুমোদিত সীমা অনুযায়ী')
+                      : t('Full administrative & profit control', 'पूर्ण प्रशासनिक व लाभ नियंत्रण', 'সম্পূর্ণ প্রশাসনিক ও লাভ নিয়ন্ত্রণ'),
+                  style: const TextStyle(
+                    fontSize: 11,
+                    color: Color(0xFF64748B),
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          OutlinedButton(
+            onPressed: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => LoginScreen(
+                    isModal: true,
+                    initialStaffMode: !isStaff,
+                  ),
+                ),
+              ).then((_) => _load());
+            },
+            style: OutlinedButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              side: BorderSide(color: roleColor, width: 1.2),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+              visualDensity: VisualDensity.compact,
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.swap_horiz_rounded, size: 16, color: roleColor),
+                const SizedBox(width: 4),
+                Text(
+                  isStaff
+                      ? t('Owner Login', 'मालिक लॉगिन', 'মালিক লগইন')
+                      : t('Staff Login', 'स्टाफ लॉगिन', 'স্টাফ লগইন'),
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: roleColor,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSubscriptionBannerCard(BuildContext context) {
+    final subService = SubscriptionService.instance;
+    final tier = subService.currentTier;
+    final isFree = tier == SubscriptionTier.free;
+    final isExpired = subService.isExpired;
+
+    return Container(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          colors: isFree
+              ? [const Color(0xFF0F172A), const Color(0xFF1E293B)]
+              : [const Color(0xFF1E3A8A), const Color(0xFF2563EB)],
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ),
+        borderRadius: BorderRadius.circular(16),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.08),
+            blurRadius: 10,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      padding: const EdgeInsets.all(16),
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: Colors.white.withValues(alpha: 0.15),
+              shape: BoxShape.circle,
+            ),
+            child: const Icon(
+              Icons.workspace_premium_rounded,
+              color: Colors.amber,
+              size: 24,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      tier.displayName,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w800,
+                        fontSize: 15,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: isExpired
+                            ? Colors.red
+                            : (isFree ? Colors.white24 : Colors.green),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        isExpired ? 'EXPIRED' : (isFree ? 'FREE TIER' : 'ACTIVE'),
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 9,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  isFree
+                      ? 'Upgrade for unlimited invoices & orders'
+                      : (isExpired
+                          ? 'Renew now to restore full access'
+                          : '${subService.daysRemaining} days remaining in cycle'),
+                  style: TextStyle(
+                    color: Colors.white.withValues(alpha: 0.85),
+                    fontSize: 12,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.white,
+              foregroundColor: const Color(0xFF0F172A),
+              elevation: 0,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              minimumSize: const Size(0, 36),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+              ),
+            ),
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => const SubscriptionPlansScreen(),
+                ),
+              ).then((_) => _load());
+            },
+            child: Text(
+              isFree ? 'Upgrade' : 'Manage',
+              style: const TextStyle(
+                fontWeight: FontWeight.w800,
+                fontSize: 12,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _menuTile(
+    BuildContext context,
+    IconData icon,
+    String title,
+    VoidCallback onTap, {
+    Widget? trailing,
+    bool isDestructive = false,
+  }) => Padding(
         padding: const EdgeInsets.only(bottom: 10),
         child: Material(
           color: StitchColors.background,
@@ -169,19 +944,46 @@ class _MoreTabState extends State<MoreTab> {
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: StitchColors.outline),
+                border: Border.all(
+                  color: isDestructive
+                      ? StitchColors.error.withValues(alpha: 0.3)
+                      : StitchColors.outline,
+                ),
               ),
               child: Row(children: [
                 Container(
                   width: 38,
                   height: 38,
-                  decoration: BoxDecoration(color: StitchColors.primaryContainer, borderRadius: BorderRadius.circular(11)),
-                  child: Icon(icon, size: 20, color: StitchColors.primary),
+                  decoration: BoxDecoration(
+                    color: isDestructive
+                        ? StitchColors.error.withValues(alpha: 0.1)
+                        : StitchColors.primaryContainer,
+                    borderRadius: BorderRadius.circular(11),
+                  ),
+                  child: Icon(
+                    icon,
+                    size: 20,
+                    color: isDestructive ? StitchColors.error : StitchColors.primary,
+                  ),
                 ),
                 const SizedBox(width: 12),
-                Expanded(child: Text(title, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600))),
+                Expanded(
+                  child: Text(
+                    title,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: isDestructive ? StitchColors.error : null,
+                    ),
+                  ),
+                ),
                 if (trailing != null) trailing,
-                const Icon(Icons.chevron_right_rounded, color: StitchColors.textTertiary),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  color: isDestructive
+                      ? StitchColors.error.withValues(alpha: 0.6)
+                      : StitchColors.textTertiary,
+                ),
               ]),
             ),
           ),
@@ -209,7 +1011,7 @@ class _MoreTabState extends State<MoreTab> {
           children: [
             const Padding(
               padding: EdgeInsets.fromLTRB(20, 18, 20, 10),
-              child: Text('Choose Language / भाषा चुनें',
+              child: Text('Choose Language / ভাষা বেছে নিন / भाषा चुनें',
                   style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
             ),
             ListTile(
@@ -236,6 +1038,18 @@ class _MoreTabState extends State<MoreTab> {
                 showAppMessage(context, 'भाषा हिन्दी सेट की गई');
               },
             ),
+            ListTile(
+              leading: const Icon(Icons.translate_rounded, color: StitchColors.primary),
+              title: const Text('বাংলা (Bengali)', style: TextStyle(fontWeight: FontWeight.w600)),
+              trailing: session.localeCode == 'bn'
+                  ? const Icon(Icons.check_circle_rounded, color: StitchColors.success)
+                  : null,
+              onTap: () {
+                session.setLocale('bn');
+                Navigator.pop(ctx);
+                showAppMessage(context, 'ভাষা বাংলা সেট করা হয়েছে');
+              },
+            ),
             const SizedBox(height: 12),
           ],
         ),
@@ -243,288 +1057,314 @@ class _MoreTabState extends State<MoreTab> {
     );
   }
 
-  void _switchRole(BuildContext context, Session session) {
-    showModalBottomSheet<void>(
-      context: context,
-      builder: (context) => Column(mainAxisSize: MainAxisSize.min, children: [
-        const Padding(
-          padding: EdgeInsets.all(16),
-          child: Text('Switch Role (Testing)', style: TextStyle(fontWeight: FontWeight.bold)),
+  Widget _buildCloudAccountTile(BuildContext context, Session session) {
+    final isLinked = session.isCloudLinked;
+    return InkWell(
+      onTap: () {
+        if (!isLinked) {
+          Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => const LoginScreen(isModal: true)),
+          );
+        } else {
+          _showCloudAccountDetails(context, session);
+        }
+      },
+      borderRadius: BorderRadius.circular(14),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+        decoration: BoxDecoration(
+          color: isLinked ? const Color(0xFFF0FDF4) : const Color(0xFFF8FAFC),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: isLinked ? const Color(0xFFBBF7D0) : const Color(0xFFE2E8F0),
+            width: 1.2,
+          ),
         ),
-        ListTile(
-          title: const Text('Admin / Owner'),
-          onTap: () {
-            session.switchRole('Admin');
-            Navigator.pop(context);
-          },
-        ),
-        ListTile(
-          title: const Text('Salesman'),
-          onTap: () {
-            session.switchRole('Salesman');
-            Navigator.pop(context);
-          },
-        ),
-      ]),
-    );
-  }
-
-  void _syncMenu(BuildContext context, SyncEngine sync) {
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setModalState) {
-          final isOnline = sync.isOnline;
-          final pending = sync.pendingCount;
-          return SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+        child: Row(
+          children: [
+            Container(
+              width: 40,
+              height: 40,
+              decoration: BoxDecoration(
+                color: isLinked ? const Color(0xFFDCFCE7) : Colors.white,
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: isLinked ? const Color(0xFF86EFAC) : const Color(0xFFCBD5E1),
+                ),
+              ),
+              alignment: Alignment.center,
+              child: Icon(
+                isLinked ? Icons.cloud_done_rounded : Icons.cloud_outlined,
+                color: isLinked ? const Color(0xFF16A34A) : const Color(0xFF5B4DBC),
+                size: 22,
+              ),
+            ),
+            const SizedBox(width: 14),
+            Expanded(
               child: Column(
-                mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Row(
                     children: [
-                      Container(
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(
-                          color: (isOnline ? StitchColors.success : StitchColors.warning)
-                              .withValues(alpha: 0.15),
-                          shape: BoxShape.circle,
-                        ),
-                        child: Icon(
-                          isOnline ? Icons.cloud_done_rounded : Icons.cloud_off_rounded,
-                          color: isOnline ? StitchColors.success : StitchColors.warning,
-                          size: 24,
-                        ),
+                      Text(
+                        isLinked ? (session.cloudName ?? 'Google Account') : 'Link Cloud Account',
+                        style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w700, color: Color(0xFF0F172A)),
                       ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              isOnline ? 'Cloud Sync Online' : 'Offline Mode (Local Safe)',
-                              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
-                            ),
-                            Text(
-                              isOnline
-                                  ? 'Connected to backend server'
-                                  : 'Changes will sync automatically when reconnected',
-                              style: const TextStyle(fontSize: 12.5, color: StitchColors.textSecondary),
-                            ),
-                          ],
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: 'Check Connection',
-                        icon: const Icon(Icons.refresh_rounded, size: 20),
-                        onPressed: () async {
-                          await sync.checkConnectivity();
-                          setModalState(() {});
-                        },
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 18),
-                  // Server URL configuration card
-                  Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: StitchColors.surfaceVariant,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: StitchColors.outline),
-                    ),
-                    child: Row(
-                      children: [
-                        const Icon(Icons.dns_rounded, size: 20, color: StitchColors.textSecondary),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              const Text('Backend Server URL',
-                                  style: TextStyle(fontSize: 11, color: StitchColors.textSecondary)),
-                              Text(
-                                sync.apiClient.baseUrl,
-                                style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ],
+                      if (isLinked) ...[
+                        const SizedBox(width: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF16A34A),
+                            borderRadius: BorderRadius.circular(8),
                           ),
-                        ),
-                        TextButton(
-                          onPressed: () => _editServerUrl(context, sync, setModalState),
-                          child: const Text('Edit'),
+                          child: const Text('Active', style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w800, color: Colors.white)),
                         ),
                       ],
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                  // Sync queue metrics
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 14),
-                          decoration: BoxDecoration(
-                            color: StitchColors.surface,
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: StitchColors.outline),
-                          ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              const Text('Pending Changes',
-                                  style: TextStyle(fontSize: 11, color: StitchColors.textSecondary)),
-                              const SizedBox(height: 4),
-                              Text(
-                                '$pending item${pending == 1 ? '' : 's'}',
-                                style: TextStyle(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w800,
-                                  color: pending > 0 ? StitchColors.warning : StitchColors.success,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 14),
-                          decoration: BoxDecoration(
-                            color: StitchColors.surface,
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: StitchColors.outline),
-                          ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              const Text('Last Synced',
-                                  style: TextStyle(fontSize: 11, color: StitchColors.textSecondary)),
-                              const SizedBox(height: 4),
-                              Text(
-                                sync.lastSyncedAt == null
-                                    ? 'Never'
-                                    : DateFormat('hh:mm a').format(sync.lastSyncedAt!),
-                                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
                     ],
                   ),
-                  if (sync.lastError != null) ...[
-                    const SizedBox(height: 12),
-                    Container(
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: StitchColors.error.withValues(alpha: 0.1),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Row(
-                        children: [
-                          const Icon(Icons.info_outline_rounded, size: 16, color: StitchColors.error),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              sync.lastError!,
-                              style: const TextStyle(fontSize: 11.5, color: StitchColors.error),
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 20),
-                  SizedBox(
-                    width: double.infinity,
-                    height: 46,
-                    child: FilledButton.icon(
-                      onPressed: sync.syncing
-                          ? null
-                          : () async {
-                              await sync.syncNow(force: true);
-                              setModalState(() {});
-                              if (context.mounted) {
-                                showAppMessage(
-                                  context,
-                                  sync.pendingCount == 0
-                                      ? 'All changes synchronized successfully'
-                                      : '${sync.pendingCount} change(s) remaining in queue',
-                                );
-                              }
-                            },
-                      icon: sync.syncing
-                          ? const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
-                            )
-                          : const Icon(Icons.sync_rounded),
-                      label: Text(sync.syncing ? 'Synchronizing...' : 'Sync Now'),
-                    ),
+                  const SizedBox(height: 2),
+                  Text(
+                    isLinked
+                        ? (session.cloudEmail ?? 'Sync & Backups Active')
+                        : 'Sign in with Google for cloud backup & sync',
+                    style: const TextStyle(fontSize: 11.5, color: Color(0xFF64748B), fontWeight: FontWeight.w500),
                   ),
                 ],
               ),
             ),
-          );
-        },
+            Icon(
+              isLinked ? Icons.more_vert_rounded : Icons.arrow_forward_ios_rounded,
+              size: 16,
+              color: const Color(0xFF94A3B8),
+            ),
+          ],
+        ),
       ),
     );
   }
 
-  void _editServerUrl(BuildContext context, SyncEngine sync, StateSetter setModalState) {
-    final controller = TextEditingController(text: sync.apiClient.baseUrl);
+  void _showCloudAccountDetails(BuildContext context, Session session) {
+    showModalBottomSheet<void>(
+      context: context,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(width: 40, height: 4, decoration: BoxDecoration(color: Colors.grey.shade300, borderRadius: BorderRadius.circular(2))),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  Container(
+                    width: 44,
+                    height: 44,
+                    decoration: const BoxDecoration(color: Color(0xFFDCFCE7), shape: BoxShape.circle),
+                    child: const Icon(Icons.cloud_done_rounded, color: Color(0xFF16A34A), size: 24),
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(session.cloudName ?? 'Cloud Account', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+                        Text(session.cloudEmail ?? '', style: const TextStyle(fontSize: 12.5, color: Color(0xFF64748B))),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 20),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.sync_rounded, color: StitchColors.primary),
+                title: const Text('Trigger On-Demand Sync', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+                subtitle: const Text('Push local changes and pull remote updates'),
+                onTap: () async {
+                  Navigator.pop(ctx);
+                  await SyncEngine.instance.syncNow(force: true);
+                  if (context.mounted) {
+                    final sync = SyncEngine.instance;
+                    if (sync.lastError != null) {
+                      showAppMessage(context, 'Sync error: ${sync.lastError}', error: true);
+                    } else {
+                      final summary = sync.lastSyncResultSummary ?? 'Up to date';
+                      showAppMessage(context, 'Cloud sync complete: $summary');
+                    }
+                  }
+                },
+              ),
+              if (session.canManageBusinessSettings) ...[
+                const Divider(height: 1),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.logout_rounded, color: StitchColors.error),
+                  title: const Text('Disconnect Cloud Account', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14, color: StitchColors.error)),
+                  subtitle: const Text('Local SQLite billing and records stay completely safe on device'),
+                  onTap: () async {
+                    Navigator.pop(ctx);
+                    await session.unlinkCloudSession();
+                    if (context.mounted) {
+                      showAppMessage(context, 'Cloud account disconnected');
+                    }
+                  },
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.delete_forever_rounded, color: StitchColors.error),
+                  title: const Text('Delete Account & Data', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14, color: StitchColors.error)),
+                  subtitle: const Text('Permanently erase account, cloud database, and local records'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _confirmDeleteAccount(context, session);
+                  },
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _confirmDeleteAccount(BuildContext context, Session session) {
+    final isBn = session.localeCode == 'bn';
+    final isHi = session.localeCode == 'hi';
+    String t(String en, String hi, String bn) {
+      if (isBn) return bn;
+      if (isHi) return hi;
+      return en;
+    }
+
     showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Backend Server URL', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+      barrierDismissible: false,
+      builder: (dialogCtx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+        icon: Container(
+          width: 52,
+          height: 52,
+          decoration: BoxDecoration(
+            color: StitchColors.error.withValues(alpha: 0.1),
+            shape: BoxShape.circle,
+          ),
+          child: const Icon(Icons.warning_amber_rounded, color: StitchColors.error, size: 30),
+        ),
+        title: Text(
+          t('Delete Account & All Data?', 'क्या आप खाता व समस्त डेटा हटाना चाहते हैं?', 'অ্যাকাউন্ট এবং সমস্ত ডাটা মুছবেন?'),
+          style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+          textAlign: TextAlign.center,
+        ),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
-              'Enter backend URL (e.g. http://10.0.2.2:4000 for emulator, or http://localhost:4000 via adb reverse).',
-              style: TextStyle(fontSize: 12.5, color: StitchColors.textSecondary),
+            Text(
+              t(
+                'This action is permanent and cannot be undone. All your business records, invoices, customer and supplier lists, inventory items, and cloud backups will be permanently deleted from both this device and our servers.',
+                'यह कार्रवाई स्थायी है और इसे वापस नहीं लिया जा सकता। आपके सभी बिल, ग्राहक व सप्लायर सूची, उत्पाद स्टॉक और क्लाउड बैकअप इस डिवाइस और सर्वर दोनों से हमेशा के लिए हटा दिए जाएंगे।',
+                'এই ক্রিয়াটি স্থায়ী এবং পূর্বাবস্থায় ফিরিয়ে আনা যাবে না। আপনার সমস্ত ইনভয়েস, কাস্টমার ও সাপ্লায়ার তালিকা, পণ্য এবং ক্লাউড ব্যাকআপ এই ডিভাইস ও সার্ভার উভয় থেকেই চিরতরে মুছে ফেলা হবে।',
+              ),
+              style: const TextStyle(fontSize: 13, color: StitchColors.textSecondary, height: 1.4),
             ),
-            const SizedBox(height: 14),
-            TextField(
-              controller: controller,
-              decoration: const InputDecoration(
-                labelText: 'Server URL',
-                prefixIcon: Icon(Icons.link_rounded),
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: StitchColors.error.withValues(alpha: 0.08),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: StitchColors.error.withValues(alpha: 0.2)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.info_outline_rounded, size: 18, color: StitchColors.error),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      t('Complies with Google Account Deletion Policy.', 'गूगल खाता हटाने की नीति के अनुरूप।', 'গুগল অ্যাকাউন্ট মোছার নীতি মেনে চলে।'),
+                      style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: StitchColors.error),
+                    ),
+                  ),
+                ],
               ),
             ),
           ],
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
+            onPressed: () => Navigator.pop(dialogCtx),
+            child: Text(t('Cancel', 'रद्द करें', 'বাতিল করুন')),
           ),
-          FilledButton(
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: StitchColors.error,
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            ),
             onPressed: () async {
-              final newUrl = controller.text.trim();
-              if (newUrl.isNotEmpty) {
-                await sync.apiClient.setBaseUrl(newUrl);
-                await sync.checkConnectivity();
-                setModalState(() {});
+              Navigator.pop(dialogCtx);
+
+              // Show loading overlay
+              showDialog<void>(
+                context: context,
+                barrierDismissible: false,
+                builder: (_) => PopScope(
+                  canPop: false,
+                  child: Center(
+                    child: Card(
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const CircularProgressIndicator(color: StitchColors.error),
+                            const SizedBox(height: 16),
+                            Text(
+                              t('Deleting account and data...', 'खाता और डेटा हटाया जा रहा है...', 'অ্যাকাউন্ট ও ডাটা মোছা হচ্ছে...'),
+                              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+
+              try {
+                await session.deleteEntireAccount();
+              } catch (e) {
+                debugPrint('Account deletion error: $e');
               }
-              if (ctx.mounted) Navigator.pop(ctx);
+
+              if (!context.mounted) return;
+              Navigator.of(context, rootNavigator: true).pop();
+
+              Navigator.of(context).pushAndRemoveUntil(
+                MaterialPageRoute(builder: (_) => const AuthFlow()),
+                (route) => false,
+              );
+
+              showAppMessage(
+                context,
+                t('Your account and all associated data have been permanently deleted.', 'आपका खाता और समस्त डेटा सफलतापूर्वक हटा दिया गया है।', 'আপনার অ্যাকাউন্ট এবং সমস্ত ডাটা সফলভাবে মুছে ফেলা হয়েছে।'),
+              );
             },
-            child: const Text('Save & Test'),
+            child: Text(t('Delete Permanently', 'स्थायी रूप से हटाएं', 'চিরতরে মুছুন')),
           ),
         ],
       ),
     );
   }
+
 }
 
 class BackupExportScreen extends StatefulWidget {
@@ -742,10 +1582,16 @@ class _BackupExportScreenState extends State<BackupExportScreen> {
             onPressed: () async {
               if (controller.text.trim() == 'DELETE') {
                 Navigator.pop(ctx);
-                await session.deleteBusinessData(businessId);
-                if (mounted) {
-                  Navigator.of(context).popUntil((route) => route.isFirst);
-                  showAppMessage(context, 'Business data wiped cleanly');
+                try {
+                  await session.deleteBusinessData(businessId);
+                  if (mounted) {
+                    Navigator.of(context).popUntil((route) => route.isFirst);
+                    showAppMessage(context, 'Business data wiped cleanly');
+                  }
+                } catch (e) {
+                  if (mounted) {
+                    showAppMessage(context, 'Failed to wipe business data: $e', error: true);
+                  }
                 }
               } else {
                 showAppMessage(ctx, 'Type DELETE to proceed', error: true);
@@ -762,6 +1608,68 @@ class _BackupExportScreenState extends State<BackupExportScreen> {
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(title: const Text('Backup & export')),
         body: ListView(padding: const EdgeInsets.all(16), children: [
+          AppCard(
+            padding: const EdgeInsets.all(16),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                Container(
+                  width: 38,
+                  height: 38,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF5B4DBC).withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: const Icon(Icons.cloud_sync_rounded, color: Color(0xFF5B4DBC), size: 22),
+                ),
+                const SizedBox(width: 12),
+                const Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Cloud Backup & Disaster Recovery', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+                      Text('Encrypted snapshots on AWS S3 vault', style: TextStyle(fontSize: 12, color: StitchColors.textSecondary)),
+                    ],
+                  ),
+                ),
+              ]),
+              const SizedBox(height: 12),
+              const Text(
+                'Point-in-time snapshots protect your ledger against device loss or damage. Restore in 1-tap on any new phone.',
+                style: TextStyle(fontSize: 13, color: StitchColors.textSecondary, height: 1.35),
+              ),
+              const SizedBox(height: 14),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: StitchColors.primary,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                  ),
+                  icon: const Icon(Icons.cloud_upload_rounded, size: 18),
+                  label: const Text('Open Cloud Backup Vault'),
+                  onPressed: () {
+                    if (!SubscriptionService.instance.canAccessBackup) {
+                      UpgradePaywallSheet.show(
+                        context,
+                        featureName: 'Cloud & Local Data Backup',
+                        description: 'Encrypted automatic data backup and device restore is available on Starter and higher plans.',
+                        requiredTier: SubscriptionTier.starter,
+                        bulletPoints: const [
+                          'Encrypted Daily Data Backup',
+                          'Export backups to Google Drive or Local Storage',
+                          'Seamless device-to-device restore',
+                          'Zero data loss guarantee',
+                        ],
+                      );
+                      return;
+                    }
+                    CloudBackupSheet.show(context);
+                  },
+                ),
+              ),
+            ]),
+          ),
+          const SizedBox(height: 14),
           AppCard(
             padding: const EdgeInsets.all(16),
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [

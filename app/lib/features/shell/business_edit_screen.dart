@@ -2,12 +2,15 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/api_client.dart';
+import '../../core/business_service.dart';
 import '../../core/gst_service.dart';
 import '../../core/models.dart';
 import '../../core/session.dart';
+import '../../core/subscription_service.dart';
 import '../../data/repositories.dart';
 import '../../theme/stitch_theme.dart';
 import '../../utils/widgets.dart';
+import '../subscription/upgrade_paywall_sheet.dart';
 
 class BusinessEditScreen extends StatefulWidget {
   const BusinessEditScreen({super.key, this.businessId, this.isNew = false});
@@ -22,10 +25,14 @@ class _BusinessEditScreenState extends State<BusinessEditScreen> {
   final _name = TextEditingController();
   final _owner = TextEditingController();
   final _gstin = TextEditingController();
-  final _state = TextEditingController();
+  final _address = TextEditingController();
   final _city = TextEditingController();
+  final _pinCode = TextEditingController();
+  final _state = TextEditingController();
   final _prefix = TextEditingController(text: 'INV');
   final _upiId = TextEditingController();
+  final _phone = TextEditingController();
+  final _email = TextEditingController();
   Business? business;
   bool saving = false;
   bool taxRegistered = true;
@@ -56,10 +63,14 @@ class _BusinessEditScreenState extends State<BusinessEditScreen> {
         _name.text = b.name;
         _owner.text = b.ownerName ?? '';
         _gstin.text = b.gstin ?? '';
-        _state.text = b.state ?? '';
+        _address.text = b.address ?? '';
         _city.text = b.city ?? '';
+        _pinCode.text = b.pinCode ?? '';
+        _state.text = b.state ?? '';
         _prefix.text = b.invoicePrefix;
         _upiId.text = b.upiId ?? '';
+        _phone.text = b.phone ?? b.invoicePhone ?? '';
+        _email.text = b.email ?? b.invoiceEmail ?? '';
         taxRegistered = b.taxRegistered;
       }
     });
@@ -73,13 +84,9 @@ class _BusinessEditScreenState extends State<BusinessEditScreen> {
 
   @override
   void dispose() {
-    _name.dispose();
-    _owner.dispose();
-    _gstin.dispose();
-    _state.dispose();
-    _city.dispose();
-    _prefix.dispose();
-    _upiId.dispose();
+    for (final c in [_name, _owner, _gstin, _address, _city, _pinCode, _state, _prefix, _upiId, _phone, _email]) {
+      c.dispose();
+    }
     super.dispose();
   }
 
@@ -99,34 +106,54 @@ class _BusinessEditScreenState extends State<BusinessEditScreen> {
     try {
       final session = context.read<Session>();
       final client = session.token != null ? (ApiClient()..setToken(session.token!)) : null;
-      final info = await GstService.instance.lookup(target, apiClient: client);
+      final info = await GstService.instance.lookup(
+        target,
+        apiClient: client,
+        gstnApiKey: session.gstnApiKey.isNotEmpty ? session.gstnApiKey : null,
+      );
       if (!mounted) return;
 
       setState(() {
-        if (info.effectiveName.isNotEmpty) {
-          _name.text = info.effectiveName;
-        }
-        if (info.effectiveOwner.isNotEmpty) {
-          _owner.text = info.effectiveOwner;
-        }
+        // State is always reliably derived from the GSTIN prefix
         if (info.state != null && info.state!.isNotEmpty) {
           _state.text = info.state!;
         }
-        if (info.city != null && info.city!.isNotEmpty) {
-          _city.text = info.city!;
-        }
         taxRegistered = true;
-        gstStatusMessage = info.isOnlineFetched
-            ? '✓ Verified GSTIN (${info.status} • ${info.state ?? "India"})'
-            : '✓ Identified (${info.constitution ?? "GST Registered"} • ${info.state ?? "India"})';
+
+        // Only fill name, owner, city, address, pinCode from real online-fetched data
+        if (info.isOnlineFetched) {
+          if (info.effectiveName.isNotEmpty) {
+            _name.text = info.effectiveName;
+          }
+          if (info.effectiveOwner.isNotEmpty) {
+            _owner.text = info.effectiveOwner;
+          }
+          if (info.city != null && info.city!.isNotEmpty) {
+            _city.text = info.city!;
+          }
+          if (info.address != null && info.address!.isNotEmpty) {
+            _address.text = info.address!;
+          }
+          if (info.pinCode != null && info.pinCode!.isNotEmpty) {
+            _pinCode.text = info.pinCode!;
+          }
+          gstStatusMessage = '✓ Verified GSTIN (${info.status} • ${info.state ?? "India"})';
+        } else {
+          gstStatusMessage = '✓ Format valid (${info.constitution ?? "GST Registered"} • ${info.state ?? "India"}) — enter name & address manually';
+        }
       });
 
-      showAppMessage(
-        context,
-        info.effectiveName.isNotEmpty
-            ? 'Business details loaded for ${info.effectiveName}'
-            : 'GST details identified (${info.state ?? ""})',
-      );
+      if (info.isOnlineFetched && info.effectiveName.isNotEmpty) {
+        showAppMessage(
+          context,
+          'Business details loaded for ${info.effectiveName}',
+        );
+      } else {
+        showAppMessage(
+          context,
+          'State auto-filled from GSTIN. Please enter business name and address.',
+        );
+      }
     } catch (e) {
       if (mounted) {
         setState(() => gstStatusMessage = 'Could not auto-fill: $e');
@@ -144,12 +171,38 @@ class _BusinessEditScreenState extends State<BusinessEditScreen> {
     setState(() => saving = true);
     try {
       if (widget.isNew) {
+        final businesses = await Repository.instance.allBusinesses();
+        if (!SubscriptionService.instance.canAddCompany(businesses.length)) {
+          setState(() => saving = false);
+          if (mounted) {
+            UpgradePaywallSheet.show(
+              context,
+              featureName: 'Multi-Company Management',
+              description:
+                  'You have reached the company limit for your plan (${SubscriptionService.instance.limits.companies} company). Upgrade to create and manage multiple businesses.',
+              requiredTier: SubscriptionTier.silver,
+              bulletPoints: const [
+                'Silver: Manage up to 2 Companies',
+                'Gold: Manage up to 5 Companies',
+                'Business Pro: Manage up to 10 Companies',
+                'Independent GSTIN, books & billing per company',
+              ],
+            );
+          }
+          return;
+        }
         final newBiz = Business(
           name: _name.text.trim(),
           ownerName: _owner.text.trim().isEmpty ? null : _owner.text.trim(),
+          phone: _phone.text.trim().isEmpty ? null : _phone.text.trim(),
+          email: _email.text.trim().isEmpty ? null : _email.text.trim(),
+          invoicePhone: _phone.text.trim().isEmpty ? null : _phone.text.trim(),
+          invoiceEmail: _email.text.trim().isEmpty ? null : _email.text.trim(),
           gstin: _gstin.text.trim().isEmpty ? null : _gstin.text.trim().toUpperCase(),
-          state: _state.text.trim().isEmpty ? null : _state.text.trim(),
+          address: _address.text.trim().isEmpty ? null : _address.text.trim(),
           city: _city.text.trim().isEmpty ? null : _city.text.trim(),
+          pinCode: _pinCode.text.trim().isEmpty ? null : _pinCode.text.trim(),
+          state: _state.text.trim().isEmpty ? null : _state.text.trim(),
           industry: 'Retail',
           upiId: _upiId.text.trim().isEmpty ? null : _upiId.text.trim(),
           invoicePrefix: _prefix.text.trim().isEmpty ? 'INV' : _prefix.text.trim(),
@@ -168,25 +221,75 @@ class _BusinessEditScreenState extends State<BusinessEditScreen> {
       } else {
         final b = business;
         if (b == null) return;
-        final updated = Business(
-          id: b.id,
+        final updated = b.copyWith(
           name: _name.text.trim(),
           ownerName: _owner.text.trim().isEmpty ? null : _owner.text.trim(),
+          phone: _phone.text.trim().isEmpty ? null : _phone.text.trim(),
+          email: _email.text.trim().isEmpty ? null : _email.text.trim(),
+          invoicePhone: _phone.text.trim().isEmpty ? null : _phone.text.trim(),
+          invoiceEmail: _email.text.trim().isEmpty ? null : _email.text.trim(),
           gstin: _gstin.text.trim().isEmpty ? null : _gstin.text.trim().toUpperCase(),
-          state: _state.text.trim().isEmpty ? null : _state.text.trim(),
+          address: _address.text.trim().isEmpty ? null : _address.text.trim(),
           city: _city.text.trim().isEmpty ? null : _city.text.trim(),
-          industry: b.industry,
+          pinCode: _pinCode.text.trim().isEmpty ? null : _pinCode.text.trim(),
+          state: _state.text.trim().isEmpty ? null : _state.text.trim(),
           upiId: _upiId.text.trim().isEmpty ? null : _upiId.text.trim(),
           invoicePrefix: _prefix.text.trim().isEmpty ? 'INV' : _prefix.text.trim(),
           taxRegistered: taxRegistered,
-          allowNegativeStock: b.allowNegativeStock,
-          invoiceSequence: b.invoiceSequence,
-          fyStart: b.fyStart,
-          currency: b.currency,
         );
+        final session = context.read<Session>();
         await Repository.instance.updateBusiness(updated, businessIdOverride: b.id);
+
+        if (session.token != null && session.token!.isNotEmpty) {
+          final client = ApiClient()..setToken(session.token!);
+          try {
+            final cloudBizId = session.cloudBusinessId;
+            if (cloudBizId != null && cloudBizId.isNotEmpty) {
+              await BusinessService(client).updateBusiness(
+                cloudBizId,
+                name: updated.name,
+                ownerName: updated.ownerName,
+                phone: updated.phone,
+                email: updated.email,
+                gstin: updated.gstin,
+                pan: updated.pan,
+                address: updated.address,
+                city: updated.city,
+                state: updated.state,
+                pinCode: updated.pinCode,
+                country: updated.country,
+                industry: updated.industry,
+                taxRegistered: updated.taxRegistered,
+                invoicePrefix: updated.invoicePrefix,
+                upiId: updated.upiId,
+              ).timeout(const Duration(seconds: 4));
+            } else {
+              final created = await BusinessService(client).createBusiness(
+                name: updated.name,
+                ownerName: updated.ownerName,
+                phone: updated.phone,
+                email: updated.email,
+                gstin: updated.gstin,
+                pan: updated.pan,
+                address: updated.address,
+                city: updated.city,
+                state: updated.state,
+                pinCode: updated.pinCode,
+                country: updated.country,
+                industry: updated.industry,
+                taxRegistered: updated.taxRegistered,
+                invoicePrefix: updated.invoicePrefix,
+                upiId: updated.upiId,
+              ).timeout(const Duration(seconds: 4));
+              await session.setCloudBusinessId(created.id);
+            }
+          } catch (e) {
+            debugPrint('Cloud business sync notice: $e');
+          }
+        }
+
         if (mounted) {
-          showAppMessage(context, 'Business updated');
+          showAppMessage(context, 'Business updated ✓');
           Navigator.of(context).pop(true);
         }
       }
@@ -261,10 +364,49 @@ class _BusinessEditScreenState extends State<BusinessEditScreen> {
                 AppTextField(controller: _owner, label: 'Owner name'),
                 const SizedBox(height: 12),
                 Row(children: [
-                  Expanded(child: AppTextField(controller: _state, label: 'State')),
+                  Expanded(
+                    child: AppTextField(
+                      controller: _phone,
+                      label: 'Phone / Mobile',
+                      hint: 'e.g. +91 98765 43210',
+                      icon: Icons.phone_outlined,
+                      keyboardType: TextInputType.phone,
+                    ),
+                  ),
                   const SizedBox(width: 12),
-                  Expanded(child: AppTextField(controller: _city, label: 'City')),
+                  Expanded(
+                    child: AppTextField(
+                      controller: _email,
+                      label: 'Email',
+                      hint: 'e.g. contact@business.com',
+                      icon: Icons.email_outlined,
+                      keyboardType: TextInputType.emailAddress,
+                    ),
+                  ),
                 ]),
+                const SizedBox(height: 12),
+                AppTextField(
+                  controller: _address,
+                  label: 'Business address',
+                  hint: 'Shop / Building, Street, Area',
+                  icon: Icons.location_on_outlined,
+                  maxLines: 2,
+                ),
+                const SizedBox(height: 12),
+                Row(children: [
+                  Expanded(child: AppTextField(controller: _city, label: 'City')),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: AppTextField(
+                      controller: _pinCode,
+                      label: 'PIN Code',
+                      hint: 'e.g. 560001',
+                      keyboardType: TextInputType.number,
+                    ),
+                  ),
+                ]),
+                const SizedBox(height: 12),
+                AppTextField(controller: _state, label: 'State'),
                 const SizedBox(height: 12),
                 AppTextField(controller: _prefix, label: 'Invoice prefix', hint: 'INV'),
                 const SizedBox(height: 12),

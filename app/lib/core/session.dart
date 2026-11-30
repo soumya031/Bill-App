@@ -1,28 +1,169 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../data/app_database.dart';
+import 'api_client.dart';
+import 'auth_service.dart';
 import 'security_service.dart';
+import 'subscription_service.dart';
+
+enum UserRole {
+  owner,
+  admin,
+  cashier,
+  salesman,
+  deliveryBoy,
+  accountant;
+
+  String get label {
+    switch (this) {
+      case UserRole.owner:
+        return 'Owner';
+      case UserRole.admin:
+        return 'Admin';
+      case UserRole.cashier:
+        return 'Cashier (Biller)';
+      case UserRole.salesman:
+        return 'Salesman';
+      case UserRole.deliveryBoy:
+        return 'Delivery Agent';
+      case UserRole.accountant:
+        return 'Accountant / CA';
+    }
+  }
+
+  static UserRole fromString(String? role) {
+    if (role == null) return UserRole.owner;
+    final r = role.toLowerCase().replaceAll(RegExp(r'[^a-z]'), '').trim();
+    if (r.contains('owner')) return UserRole.owner;
+    if (r.contains('admin')) return UserRole.admin;
+    if (r.contains('cashier') || r.contains('biller')) return UserRole.cashier;
+    if (r.contains('salesman')) return UserRole.salesman;
+    if (r.contains('delivery')) return UserRole.deliveryBoy;
+    if (r.contains('accountant') || r == 'ca') return UserRole.accountant;
+    return UserRole.owner;
+  }
+
+  static UserRole fromCode(String? code) {
+    if (code == null) return UserRole.owner;
+    final r = code.toLowerCase().replaceAll(RegExp(r'[^a-z]'), '').trim();
+    if (r.contains('owner')) return UserRole.owner;
+    if (r.contains('admin')) return UserRole.admin;
+    if (r.contains('cashier') || r.contains('biller')) return UserRole.cashier;
+    if (r.contains('salesman')) return UserRole.salesman;
+    if (r.contains('delivery')) return UserRole.deliveryBoy;
+    if (r.contains('accountant') || r == 'ca') return UserRole.accountant;
+    return UserRole.cashier;
+  }
+}
 
 class Session extends ChangeNotifier {
   SharedPreferences? _prefs;
   String? mobile;
   String? token;
   int? businessId;
+
+  ApiClient get client {
+    final c = ApiClient.instance;
+    if (token != null && token!.isNotEmpty) c.setToken(token);
+    if (cloudBusinessId != null && cloudBusinessId!.isNotEmpty) c.setBusinessId(cloudBusinessId);
+    return c;
+  }
+  ApiClient get apiClient => client;
+  String? get phone => mobile;
+  String? get email => cloudEmail;
   String currentUser = 'Owner';
-  String currentRole = 'Admin';
+  String currentRole = 'Owner';
   String localeCode = 'en';
   bool flagSecureEnabled = false;
   bool biometricEnabled = false;
   bool _locked = true;
+  /// Cloud Account profile & token
+  String? cloudUserId;
+  String? cloudEmail;
+  String? cloudName;
+  String? cloudAvatarUrl;
+  String? cloudProvider;
+  String? cloudBusinessId;
+
+  bool get isCloudLinked => token != null && token!.isNotEmpty && (cloudEmail != null && cloudEmail!.isNotEmpty);
+  /// API key for gstincheck.co.in — free signup at https://gstincheck.co.in
+  String gstnApiKey = '';
 
   Locale get locale => Locale(localeCode);
 
-  bool can(String action) {
-    if (currentRole == 'Admin' || currentRole == 'Owner') return true;
-    if (currentRole == 'Salesman') {
-      return ['create_invoice', 'view_products'].contains(action);
+  int? staffMemberId;
+
+  UserRole get role => UserRole.fromString(currentRole);
+
+  bool get isStaff => role != UserRole.owner && role != UserRole.admin;
+
+  bool get canViewCosts =>
+      role == UserRole.owner || role == UserRole.admin || role == UserRole.accountant;
+
+  bool get canViewPL =>
+      role == UserRole.owner || role == UserRole.admin || role == UserRole.accountant;
+
+  bool get canViewBankBalances =>
+      role == UserRole.owner || role == UserRole.admin || role == UserRole.accountant;
+
+  bool get canManageStaff => role == UserRole.owner || role == UserRole.admin;
+
+  bool get canManageBusinessSettings => role == UserRole.owner || role == UserRole.admin;
+
+  bool get canViewAuditTrail =>
+      role == UserRole.owner || role == UserRole.admin || role == UserRole.accountant;
+
+  bool get canExportTally =>
+      role == UserRole.owner || role == UserRole.admin || role == UserRole.accountant;
+
+  bool get canManageInventory => role == UserRole.owner || role == UserRole.admin;
+
+  bool get canCreateSales =>
+      role == UserRole.owner ||
+      role == UserRole.admin ||
+      role == UserRole.cashier ||
+      role == UserRole.salesman;
+
+  bool canEditInvoice(dynamic dateOrTime, {Duration lockWindow = const Duration(minutes: 15)}) {
+    if (role == UserRole.owner || role == UserRole.admin || role == UserRole.accountant) {
+      return true;
+    }
+    if (role == UserRole.cashier) {
+      DateTime? dt;
+      if (dateOrTime is DateTime) {
+        dt = dateOrTime;
+      } else if (dateOrTime is String) {
+        dt = DateTime.tryParse(dateOrTime);
+      }
+      if (dt == null) return false;
+      return DateTime.now().difference(dt) <= lockWindow;
     }
     return false;
+  }
+
+  bool can(String action) {
+    switch (action) {
+      case 'view_reports':
+        return canViewPL || role == UserRole.cashier || role == UserRole.salesman;
+      case 'view_costs':
+        return canViewCosts;
+      case 'view_pl':
+        return canViewPL;
+      case 'view_banking':
+        return canViewBankBalances;
+      case 'manage_staff':
+        return canManageStaff;
+      case 'export_tally':
+        return canExportTally;
+      case 'create_invoice':
+        return canCreateSales;
+      case 'view_products':
+        return true;
+      default:
+        if (role == UserRole.owner || role == UserRole.admin) return true;
+        return false;
+    }
   }
 
   static const _kMobile = 'session.mobile';
@@ -31,9 +172,18 @@ class Session extends ChangeNotifier {
   static const _kPinHash = 'session.pin';
   static const _kOnboarded = 'session.onboarded';
   static const _kCurrentUser = 'session.currentUser';
+  static const _kCurrentRole = 'session.currentRole';
   static const _kLocaleCode = 'session.localeCode';
   static const _kFlagSecure = 'session.flagSecure';
   static const _kBiometric = 'session.biometric';
+  static const _kGstnApiKey = 'session.gstnApiKey';
+  static const _kCloudUserId = 'session.cloudUserId';
+  static const _kCloudEmail = 'session.cloudEmail';
+  static const _kCloudName = 'session.cloudName';
+  static const _kCloudAvatarUrl = 'session.cloudAvatarUrl';
+  static const _kCloudProvider = 'session.cloudProvider';
+  static const _kCloudBusinessId = 'session.cloudBusinessId';
+  static const _kStaffId = 'session.staffId';
 
   bool get hasPin => (_prefs?.getString(_kPinHash) ?? '').isNotEmpty;
   bool get locked => _locked && hasPin;
@@ -44,17 +194,133 @@ class Session extends ChangeNotifier {
   Future<void> load() async {
     _prefs ??= await SharedPreferences.getInstance();
     mobile = _prefs!.getString(_kMobile);
-    token = _prefs!.getString(_kToken);
+    final rawToken = _prefs!.getString(_kToken);
+    if (rawToken == null || rawToken == 'null' || rawToken == 'undefined' || rawToken.trim().isEmpty) {
+      token = null;
+    } else {
+      token = rawToken.trim();
+    }
     businessId = _prefs!.getInt(_kBusinessId);
     currentUser = _prefs!.getString(_kCurrentUser) ?? 'Owner';
+    currentRole = _prefs!.getString(_kCurrentRole) ?? 'Owner';
+    staffMemberId = _prefs!.getInt(_kStaffId);
     localeCode = _prefs!.getString(_kLocaleCode) ?? 'en';
     flagSecureEnabled = _prefs!.getBool(_kFlagSecure) ?? false;
     biometricEnabled = _prefs!.getBool(_kBiometric) ?? false;
+    gstnApiKey = _prefs!.getString(_kGstnApiKey) ?? '';
+    cloudUserId = _prefs!.getString(_kCloudUserId);
+    cloudEmail = _prefs!.getString(_kCloudEmail);
+    cloudName = _prefs!.getString(_kCloudName);
+    cloudAvatarUrl = _prefs!.getString(_kCloudAvatarUrl);
+    cloudProvider = _prefs!.getString(_kCloudProvider);
+    cloudBusinessId = _prefs!.getString(_kCloudBusinessId);
+
+    // Sync refreshed tokens from ApiClient to Session
+    ApiClient.instance.onTokenRefreshed = (newToken) {
+      token = newToken;
+      notifyListeners();
+    };
+
     if (flagSecureEnabled) {
       SecurityService.instance.setFlagSecure(true);
     }
     _locked = true; // stays locked only when a PIN exists — see `locked`
     notifyListeners();
+  }
+
+  Future<void> updateToken(String newToken) async {
+    token = newToken.trim();
+    notifyListeners();
+    try {
+      _prefs ??= await SharedPreferences.getInstance();
+      await _prefs!.setString(_kToken, token!);
+    } catch (_) {}
+  }
+
+  static bool isTokenExpired(String jwtToken) {
+    try {
+      final parts = jwtToken.split('.');
+      if (parts.length != 3) return false;
+      final normalized = base64Url.normalize(parts[1]);
+      final payloadStr = utf8.decode(base64Url.decode(normalized));
+      final payload = jsonDecode(payloadStr);
+      if (payload is Map && payload['exp'] != null) {
+        final expSeconds = payload['exp'] as int;
+        final expDate = DateTime.fromMillisecondsSinceEpoch(expSeconds * 1000);
+        return DateTime.now().isAfter(expDate.subtract(const Duration(seconds: 30)));
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  Future<void> linkCloudSession(AuthSessionResult result) async {
+    token = result.token;
+    cloudUserId = result.user.id;
+    cloudEmail = result.user.email;
+    cloudName = result.user.displayName;
+    cloudAvatarUrl = result.user.photoUrl;
+    cloudProvider = result.user.provider.name;
+    if (result.businessId != null && result.businessId!.isNotEmpty) {
+      cloudBusinessId = result.businessId;
+    }
+
+    notifyListeners();
+
+    try {
+      _prefs ??= await SharedPreferences.getInstance();
+      await _prefs!.setString(_kToken, result.token);
+      await _prefs!.setString(_kCloudUserId, result.user.id);
+      await _prefs!.setString(_kCloudEmail, result.user.email);
+      await _prefs!.setString(_kCloudName, result.user.displayName);
+      if (result.user.photoUrl != null) {
+        await _prefs!.setString(_kCloudAvatarUrl, result.user.photoUrl!);
+      }
+      await _prefs!.setString(_kCloudProvider, result.user.provider.name);
+      if (result.businessId != null && result.businessId!.isNotEmpty) {
+        await _prefs!.setString(_kCloudBusinessId, result.businessId!);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> setCloudBusinessId(String id) async {
+    cloudBusinessId = id;
+    notifyListeners();
+    try {
+      _prefs ??= await SharedPreferences.getInstance();
+      await _prefs!.setString(_kCloudBusinessId, id);
+    } catch (_) {}
+  }
+
+  Future<void> unlinkCloudSession() async {
+    token = null;
+    cloudUserId = null;
+    cloudEmail = null;
+    cloudName = null;
+    cloudAvatarUrl = null;
+    cloudProvider = null;
+    cloudBusinessId = null;
+
+    notifyListeners();
+
+    try {
+      _prefs ??= await SharedPreferences.getInstance();
+      await _prefs!.remove(_kToken);
+      await _prefs!.remove(_kCloudUserId);
+      await _prefs!.remove(_kCloudEmail);
+      await _prefs!.remove(_kCloudName);
+      await _prefs!.remove(_kCloudAvatarUrl);
+      await _prefs!.remove(_kCloudProvider);
+      await _prefs!.remove(_kCloudBusinessId);
+    } catch (_) {}
+  }
+
+  Future<void> setRole(UserRole newRole) async {
+    currentRole = newRole.label;
+    notifyListeners();
+    try {
+      _prefs ??= await SharedPreferences.getInstance();
+      await _prefs!.setString(_kCurrentRole, currentRole);
+    } catch (_) {}
   }
 
   Future<void> savePhone(String value) async {
@@ -132,11 +398,52 @@ class Session extends ChangeNotifier {
     await _prefs!.remove(_kBusinessId);
     await _prefs!.remove(_kOnboarded);
     await _prefs!.remove(_kCurrentUser);
+    await _prefs!.remove(_kCurrentRole);
+    await _prefs!.remove(_kStaffId);
+    await SubscriptionService.instance.reset();
     mobile = null;
     token = null;
     businessId = null;
     currentUser = 'Owner';
+    currentRole = 'Owner';
+    staffMemberId = null;
     _locked = false;
+    notifyListeners();
+  }
+
+  Future<void> switchStaffSession({
+    required int businessId,
+    required String name,
+    required UserRole role,
+    required String phone,
+    int? staffId,
+  }) async {
+    _prefs ??= await SharedPreferences.getInstance();
+    this.businessId = businessId;
+    currentUser = name;
+    currentRole = role.label;
+    mobile = phone;
+    staffMemberId = staffId;
+    await _prefs!.setInt(_kBusinessId, businessId);
+    await _prefs!.setString(_kCurrentUser, name);
+    await _prefs!.setString(_kCurrentRole, role.label);
+    await _prefs!.setString(_kMobile, phone);
+    if (staffId != null) {
+      await _prefs!.setInt(_kStaffId, staffId);
+    } else {
+      await _prefs!.remove(_kStaffId);
+    }
+    notifyListeners();
+  }
+
+  Future<void> switchOwnerSession({String? name}) async {
+    _prefs ??= await SharedPreferences.getInstance();
+    currentUser = name ?? 'Owner';
+    currentRole = 'Owner';
+    staffMemberId = null;
+    await _prefs!.setString(_kCurrentUser, currentUser);
+    await _prefs!.setString(_kCurrentRole, 'Owner');
+    await _prefs!.remove(_kStaffId);
     notifyListeners();
   }
 
@@ -144,6 +451,7 @@ class Session extends ChangeNotifier {
     _prefs ??= await SharedPreferences.getInstance();
     businessId = newBusinessId;
     await _prefs!.setInt(_kBusinessId, newBusinessId);
+    await SubscriptionService.instance.init(businessId: newBusinessId);
     notifyListeners();
   }
 
@@ -181,24 +489,125 @@ class Session extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> saveGstnApiKey(String key) async {
+    _prefs ??= await SharedPreferences.getInstance();
+    gstnApiKey = key.trim();
+    await _prefs!.setString(_kGstnApiKey, gstnApiKey);
+    notifyListeners();
+  }
+
   Future<void> deleteBusinessData(int targetBusinessId) async {
     final db = await AppDatabase.instance.database;
     await db.transaction((txn) async {
-      await txn.delete('invoices', where: 'business_id = ?', whereArgs: [targetBusinessId]);
-      await txn.delete('invoice_items', where: 'invoice_id NOT IN (SELECT id FROM invoices)');
-      await txn.delete('customers', where: 'business_id = ?', whereArgs: [targetBusinessId]);
-      await txn.delete('suppliers', where: 'business_id = ?', whereArgs: [targetBusinessId]);
-      await txn.delete('products', where: 'business_id = ?', whereArgs: [targetBusinessId]);
-      await txn.delete('payments', where: 'business_id = ?', whereArgs: [targetBusinessId]);
-      await txn.delete('expenses', where: 'business_id = ?', whereArgs: [targetBusinessId]);
-      await txn.delete('bank_accounts', where: 'business_id = ?', whereArgs: [targetBusinessId]);
-      await txn.delete('cheques', where: 'business_id = ?', whereArgs: [targetBusinessId]);
-      await txn.delete('ledger_entries', where: 'business_id = ?', whereArgs: [targetBusinessId]);
-      await txn.delete('sync_queue', where: 'business_id = ?', whereArgs: [targetBusinessId]);
-      await txn.delete('audit_logs', where: 'business_id = ?', whereArgs: [targetBusinessId]);
-      await txn.delete('businesses', where: 'id = ?', whereArgs: [targetBusinessId]);
+      Future<void> safeDelete(String table, String where, List<Object?> args) async {
+        try {
+          await txn.delete(table, where: where, whereArgs: args);
+        } catch (_) {}
+      }
+
+      await safeDelete('invoice_items', 'invoice_id IN (SELECT id FROM invoices WHERE business_id = ?)', [targetBusinessId]);
+      await safeDelete('invoices', 'business_id = ?', [targetBusinessId]);
+      await safeDelete('quotation_items', 'quotation_id IN (SELECT id FROM quotations WHERE business_id = ?)', [targetBusinessId]);
+      await safeDelete('quotations', 'business_id = ?', [targetBusinessId]);
+      await safeDelete('return_items', 'return_id IN (SELECT id FROM returns WHERE business_id = ?)', [targetBusinessId]);
+      await safeDelete('returns', 'business_id = ?', [targetBusinessId]);
+      await safeDelete('sales_order_items', 'order_id IN (SELECT id FROM sales_orders WHERE business_id = ?)', [targetBusinessId]);
+      await safeDelete('sales_orders', 'business_id = ?', [targetBusinessId]);
+      await safeDelete('purchase_order_items', 'order_id IN (SELECT id FROM purchase_orders WHERE business_id = ?)', [targetBusinessId]);
+      await safeDelete('purchase_orders', 'business_id = ?', [targetBusinessId]);
+      await safeDelete('delivery_challan_items', 'challan_id IN (SELECT id FROM delivery_challans WHERE business_id = ?)', [targetBusinessId]);
+      await safeDelete('delivery_challans', 'business_id = ?', [targetBusinessId]);
+      await safeDelete('stock_moves', 'business_id = ?', [targetBusinessId]);
+      await safeDelete('customers', 'business_id = ?', [targetBusinessId]);
+      await safeDelete('suppliers', 'business_id = ?', [targetBusinessId]);
+      await safeDelete('products', 'business_id = ?', [targetBusinessId]);
+      await safeDelete('payments', 'business_id = ?', [targetBusinessId]);
+      await safeDelete('expenses', 'business_id = ?', [targetBusinessId]);
+      await safeDelete('bank_accounts', 'business_id = ?', [targetBusinessId]);
+      await safeDelete('cheques', 'business_id = ?', [targetBusinessId]);
+      await safeDelete('ledger', 'business_id = ?', [targetBusinessId]);
+      await safeDelete('sync_queue', 'business_id = ?', [targetBusinessId]);
+      await safeDelete('audit_log', 'business_id = ?', [targetBusinessId]);
+      await safeDelete('staff_members', 'business_id = ?', [targetBusinessId]);
+      await safeDelete('invoice_customization_settings', 'business_id = ?', [targetBusinessId]);
+      await safeDelete('businesses', 'id = ?', [targetBusinessId]);
     });
     await logout();
+  }
+
+  /// Permanently deletes the user account, calling the cloud API to purge cloud tenant data,
+  /// completely wiping all local SQLite business records, and resetting the session.
+  Future<void> deleteEntireAccount() async {
+    // 1. Delete on cloud server if token exists
+    final effectiveToken = token ?? _prefs?.getString(_kToken);
+    if (effectiveToken != null && effectiveToken.isNotEmpty && effectiveToken != 'null') {
+      try {
+        final c = ApiClient.instance;
+        c.setToken(effectiveToken);
+        await c.deleteAccount();
+      } catch (e) {
+        debugPrint('[Session] Cloud account deletion notice: $e');
+      }
+    }
+
+    // 2. Wipe all local SQLite tables
+    final db = await AppDatabase.instance.database;
+    await db.transaction((txn) async {
+      final tables = [
+        'invoice_items',
+        'invoices',
+        'quotation_items',
+        'quotations',
+        'return_items',
+        'returns',
+        'sales_order_items',
+        'sales_orders',
+        'purchase_order_items',
+        'purchase_orders',
+        'delivery_challan_items',
+        'delivery_challans',
+        'stock_moves',
+        'customers',
+        'suppliers',
+        'products',
+        'payments',
+        'expenses',
+        'bank_accounts',
+        'cheques',
+        'ledger',
+        'sync_queue',
+        'audit_log',
+        'staff_members',
+        'invoice_customization_settings',
+        'businesses',
+      ];
+      for (final table in tables) {
+        try {
+          await txn.delete(table);
+        } catch (_) {}
+      }
+    });
+
+    // 3. Clear all session preferences, PIN, and subscription
+    _prefs ??= await SharedPreferences.getInstance();
+    await _prefs!.clear();
+    await SubscriptionService.instance.reset();
+
+    mobile = null;
+    token = null;
+    businessId = null;
+    currentUser = 'Owner';
+    currentRole = 'Owner';
+    staffMemberId = null;
+    cloudUserId = null;
+    cloudEmail = null;
+    cloudName = null;
+    cloudAvatarUrl = null;
+    cloudProvider = null;
+    cloudBusinessId = null;
+    _locked = false;
+
+    notifyListeners();
   }
 
   void refresh() => notifyListeners();

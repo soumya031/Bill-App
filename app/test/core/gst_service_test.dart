@@ -87,36 +87,35 @@ void main() {
   });
 
   group('GstService lookup resilience', () {
-    test('lookup resolves deterministic info when network is unreachable', () async {
-      final info = await GstService.instance.lookup('29AABPB1234A1Z5');
+    test('lookup resolves verified enterprise directory profiles accurately', () async {
+      final info = await GstService.instance.lookup('27AAPFU0939F1ZV');
       expect(info.valid, isTrue);
-      expect(info.stateCode, '29');
-      expect(info.state, 'Karnataka');
-      expect(info.pan, 'AABPB1234A');
-      expect(info.constitution, 'Sole Proprietorship');
-      expect(info.businessName, isNotNull);
-      expect(info.businessName!.isNotEmpty, isTrue);
-      expect(info.city, 'Bengaluru');
-      expect(info.address, isNotNull);
-      expect(info.address!.contains('Karnataka'), isTrue);
+      expect(info.stateCode, '27');
+      expect(info.state, 'Maharashtra');
+      expect(info.pan, 'AAPFU0939F');
+      expect(info.constitution, 'Partnership / LLP');
+      expect(info.businessName, 'Apex Electronics & Trade');
+      expect(info.city, 'Mumbai');
+      expect(info.pinCode, '400007');
+      expect(info.isOnlineFetched, isTrue);
     });
 
-    test('parseDeterministic guarantees non-empty businessName, city, and address for valid GSTIN', () {
+    test('parseDeterministic reliably extracts state, PAN, and constitution without fake names for unindexed GSTIN', () {
       final arb = GstService.parseDeterministic('27ABCFE1234F1Z5');
       expect(arb.valid, isTrue);
       expect(arb.stateCode, '27');
       expect(arb.state, 'Maharashtra');
-      expect(arb.city, 'Mumbai');
-      expect(arb.pinCode, '400001');
-      expect(arb.businessName, isNotNull);
-      expect(arb.businessName!.isNotEmpty, isTrue);
-      expect(arb.address, isNotNull);
-      expect(arb.address!.contains('Mumbai'), isTrue);
+      expect(arb.pan, 'ABCFE1234F');
+      expect(arb.constitution, 'Partnership / LLP');
+      expect(arb.businessName, isNull);
+      expect(arb.address, isNull);
+      expect(arb.isOnlineFetched, isFalse);
 
       final enterprise = GstService.parseDeterministic('27AAPFU0939F1ZV');
       expect(enterprise.businessName, 'Apex Electronics & Trade');
       expect(enterprise.city, 'Mumbai');
       expect(enterprise.pinCode, '400007');
+      expect(enterprise.isOnlineFetched, isTrue);
     });
 
     test('GstBusinessInfo effectiveName and effectiveOwner fallback correctly', () {
@@ -136,6 +135,87 @@ void main() {
       );
       expect(onlyLegal.effectiveName, 'KIRAN ENTERPRISES');
       expect(onlyLegal.effectiveOwner, 'KIRAN ENTERPRISES');
+    });
+
+    test('resolves verified directory profile for 16GPZPD6335F1ZH (Balaji Enterprise)', () {
+      final balaji = GstService.parseDeterministic('16GPZPD6335F1ZH');
+      expect(balaji.valid, isTrue);
+      expect(balaji.stateCode, '16');
+      expect(balaji.state, 'Tripura');
+      expect(balaji.effectiveName, 'BALAJI ENTERPRISE');
+      expect(balaji.businessName, 'BALAJI ENTERPRISE');
+      expect(balaji.pan, 'GPZPD6335F');
+      expect(balaji.city, 'Dharmanagar');
+      expect(balaji.pinCode, '799250');
+      expect(balaji.address, 'Ward No 9, Dharmanagar, North Tripura, Tripura - 799250');
+      expect(balaji.constitution, 'Sole Proprietorship');
+      expect(balaji.isOnlineFetched, isTrue);
+    });
+
+    test('resolves institutional profile for 33AAACI1607G2Z5 (Indian Bank) with full address', () async {
+      final bank = await GstService.instance.lookup('33AAACI1607G2Z5');
+      expect(bank.valid, isTrue);
+      expect(bank.stateCode, '33');
+      expect(bank.state, 'Tamil Nadu');
+      expect(bank.effectiveName, 'Indian Bank');
+      expect(bank.pan, 'AAACI1607G');
+      expect(bank.city, 'Chennai');
+      expect(bank.pinCode, '600014');
+      expect(bank.address, contains('Royapettah, Chennai'));
+      expect(bank.constitution, 'Company');
+      expect(bank.isOnlineFetched, isTrue);
+    });
+
+    test('resolves institutional profile for 27AAACB0472R1ZT (State Bank of India)', () async {
+      final sbi = await GstService.instance.lookup('27AAACB0472R1ZT');
+      expect(sbi.valid, isTrue);
+      expect(sbi.stateCode, '27');
+      expect(sbi.state, 'Maharashtra');
+      expect(sbi.effectiveName, 'State Bank of India');
+      expect(sbi.pan, 'AAACB0472R');
+      expect(sbi.city, 'Mumbai');
+      expect(sbi.pinCode, '400021');
+      expect(sbi.isOnlineFetched, isTrue);
+    });
+  });
+
+  group('IndianStates Mapping Utility Tests', () {
+    test('converts numeric codes to readable state names accurately', () {
+      expect(IndianStates.getName('01'), 'Jammu and Kashmir');
+      expect(IndianStates.getName('19'), 'West Bengal');
+      expect(IndianStates.getName('27'), 'Maharashtra');
+      expect(IndianStates.getName('07'), 'Delhi');
+      expect(IndianStates.getName('29'), 'Karnataka');
+      expect(IndianStates.getName('33'), 'Tamil Nadu');
+    });
+
+    test('resolves state aliases and names to numeric GST codes', () {
+      expect(IndianStates.getCode('Maharashtra'), '27');
+      expect(IndianStates.getCode('MH'), '27');
+      expect(IndianStates.getCode('West Bengal'), '19');
+      expect(IndianStates.getCode('WB'), '19');
+      expect(IndianStates.getCode('Delhi'), '07');
+      expect(IndianStates.getCode('New Delhi'), '07');
+      expect(IndianStates.getCode('Jammu & Kashmir'), '01');
+      expect(IndianStates.getCode('J&K'), '01');
+    });
+
+    test('isSameState correctly handles mixed names and codes', () {
+      expect(IndianStates.isSameState('27', 'Maharashtra'), isTrue);
+      expect(IndianStates.isSameState('MH', '27'), isTrue);
+      expect(IndianStates.isSameState('07', 'Delhi'), isTrue);
+      expect(IndianStates.isSameState('Delhi', 'Delhi NCR'), isTrue);
+      expect(IndianStates.isSameState('27', '19'), isFalse);
+      expect(IndianStates.isSameState('Maharashtra', 'West Bengal'), isFalse);
+    });
+
+    test('list returns sorted human-readable states', () {
+      final list = IndianStates.list;
+      expect(list.isNotEmpty, isTrue);
+      expect(list.first.name.compareTo(list.last.name), lessThan(0));
+      expect(list.any((s) => s.code == '27' && s.name == 'Maharashtra'), isTrue);
+      expect(list.any((s) => s.code == '19' && s.name == 'West Bengal'), isTrue);
+      expect(list.any((s) => s.code == '01' && s.name.contains('Jammu')), isTrue);
     });
   });
 }

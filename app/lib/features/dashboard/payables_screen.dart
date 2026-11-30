@@ -5,11 +5,13 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../core/models.dart';
 import '../../core/money.dart';
 import '../../core/session.dart';
+import '../../core/subscription_service.dart';
 import '../../data/repositories.dart';
 import '../../l10n/app_localizations.dart';
 import '../../theme/stitch_theme.dart';
 import '../../utils/widgets.dart';
 import '../payments/payment_form.dart';
+import '../subscription/upgrade_paywall_sheet.dart';
 import '../suppliers/supplier_detail_screen.dart';
 
 class PayablesScreen extends StatefulWidget {
@@ -61,6 +63,21 @@ class _PayablesScreenState extends State<PayablesScreen> {
 
   Future<void> _openWhatsApp(String? phone, String supplierName) async {
     if (phone == null || phone.isEmpty) return;
+    if (!SubscriptionService.instance.canAccessPaymentReminder) {
+      UpgradePaywallSheet.show(
+        context,
+        featureName: 'WhatsApp Payment Reminders',
+        description: 'Automated 1-Tap WhatsApp payment reminders and vendor messaging is available on Silver and higher plans.',
+        requiredTier: SubscriptionTier.silver,
+        bulletPoints: const [
+          '1-Tap WhatsApp Vendor & Customer Reminders',
+          'Automated balance notifications',
+          'Bank account & UPI payment links',
+          'Unlimited WhatsApp sharing',
+        ],
+      );
+      return;
+    }
     final clean = phone.replaceAll(RegExp(r'[^0-9]'), '');
     final formatted = clean.length == 10 ? '91$clean' : clean;
     final message = 'Hello $supplierName,\nRegarding our pending account balance with you.';
@@ -114,7 +131,7 @@ class _PayablesScreenState extends State<PayablesScreen> {
                     controller: searchController,
                     onChanged: (v) => setState(() => query = v),
                     decoration: InputDecoration(
-                      hintText: l10n.isHindi ? 'सप्लायर खोजें' : 'Search supplier or phone...',
+                      hintText: l10n.text('search_suppliers'),
                       prefixIcon: const Icon(Icons.search_rounded, size: 20),
                       suffixIcon: query.isNotEmpty
                           ? IconButton(
@@ -248,7 +265,7 @@ class _PayablesHero extends StatelessWidget {
                   borderRadius: BorderRadius.circular(20),
                 ),
                 child: Text(
-                  '$partyCount ${l10n.isHindi ? 'सप्लायर' : 'Suppliers'}',
+                  '$partyCount ${l10n.text('suppliers')}',
                   style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600),
                 ),
               ),
@@ -266,7 +283,7 @@ class _PayablesHero extends StatelessWidget {
           ),
           const SizedBox(height: 4),
           Text(
-            l10n.isHindi ? 'कुल बकाया जो आपको चुकाना है' : 'Total outstanding balance owed to suppliers',
+            l10n.text('total_owed_suppliers'),
             style: TextStyle(
               color: Colors.white.withValues(alpha: 0.8),
               fontSize: 12,
@@ -348,7 +365,7 @@ class _CreditorCard extends StatelessWidget {
                               ),
                             ] else
                               Text(
-                                l10n.isHindi ? 'कोई फोन नहीं' : 'No contact saved',
+                                l10n.text('no_contact_saved'),
                                 style: TextStyle(fontSize: 12, color: Colors.grey.shade500),
                               ),
                           ],
